@@ -2,7 +2,7 @@ FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 # renovate: datasource=node-version depName=node
-ARG NODE_VERSION=24
+ARG NODE_VERSION=26
 ENV NODE_VERSION=${NODE_VERSION}
 
 # Make npm behave well in a container
