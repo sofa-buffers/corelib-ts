@@ -25,6 +25,7 @@ jobs:
   # bad tag surfaces here with a clear message instead of deep inside
   # `npm publish`. Emits the resolved version for the publish job to consume.
   guard:
+    name: Check version
     runs-on: ubuntu-latest
     # A hung step must fail fast and say which one it was: the account gets 20
     # concurrent Actions slots, and a wedged job holds one of them for six
@@ -125,6 +126,7 @@ jobs:
           echo "$VERSION is not yet on npm — clear to publish."
 
   publish:
+    name: Publish to npm
     needs: guard
     runs-on: ubuntu-latest
     # Longer than the other jobs: this one installs npm@latest, runs the full
