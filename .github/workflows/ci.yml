@@ -23,6 +23,7 @@ jobs:
   # type error fails every one of the eleven jobs below in exactly the same
   # way — so pay for one runner to learn that, not eleven.
   lint:
+    name: Lint
     runs-on: ubuntu-latest
     # A hung step must fail fast and say which one it was: the account gets 20
     # concurrent Actions slots, and a wedged job holds one of them for six
@@ -50,6 +51,7 @@ jobs:
   # then imports this one artifact, which is the point: they must all exercise
   # the same bundle, the one that would be published.
   build:
+    name: Build
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -74,6 +76,7 @@ jobs:
           retention-days: 1
 
   build-test:
+    name: Test (Node ${{ matrix.node-version }})
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -127,6 +130,7 @@ jobs:
   # no s390x tag to run. So the runner emulates directly, with qemu-user, the
   # s390x runtime from Ubuntu ports, and Node's own s390x build.
   big-endian:
+    name: Big endian (s390x)
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -257,6 +261,7 @@ jobs:
   # so those jobs need no npm install at all — they only ever see what a
   # consumer would see.
   smoke-node:
+    name: Use as library (Node ${{ matrix.node-version }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -288,6 +293,7 @@ jobs:
   # @types/node and no skipLibCheck, on the oldest compiler sofabgen's projects
   # allow and on the newest.
   smoke-types:
+    name: Use as library (TypeScript ${{ matrix.typescript }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -316,6 +322,7 @@ jobs:
           npx tsc --strict --noEmit --target es2020 --lib es2020 --module nodenext --moduleResolution nodenext consumer.ts
 
   smoke-deno:
+    name: Use as library (Deno)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -332,6 +339,7 @@ jobs:
         run: deno run --allow-read test/smoke.mjs
 
   smoke-bun:
+    name: Use as library (Bun)
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -350,6 +358,7 @@ jobs:
         run: bun ./test/smoke.cjs
 
   coverage:
+    name: Coverage
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10

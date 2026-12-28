@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   check-versions:
+    name: Check versions
     runs-on: ubuntu-latest
     # A hung step must fail fast and say which one it was: the account gets 20
     # concurrent Actions slots, and a wedged job holds one of them for six
