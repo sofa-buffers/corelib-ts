@@ -1,6 +1,7 @@
 FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+# renovate: datasource=node-version depName=node
 ARG NODE_VERSION=24
 ENV NODE_VERSION=${NODE_VERSION}
 

@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  # A new compiler, runtime or runner image can break this library without a
+  # commit here, so the whole pipeline also runs every Monday.
+  schedule:
+    - cron: "30 5 * * 1"
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -26,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 24 (current LTS)
+      - name: Use Node.js
         uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -51,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 24 (current LTS)
+      - name: Use Node.js
         uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -79,8 +84,10 @@ jobs:
         #   20 = Iron   (EOL, still allowed by `engines: node >=20`)
         #   22 = Jod    (LTS)
         #   24 = Krypton(LTS)
-        #   26 = Current
-        node-version: [20, 22, 24, 26]
+        #   26 = the line everything else here runs on
+        #   >=26 = the newest release, whatever that is on the day of the run
+        #          (a range, because `latest` can resolve to an alpha)
+        node-version: [20, 22, 24, 26, '>=26']
     steps:
       - uses: actions/checkout@v7
 
@@ -88,6 +95,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
+          check-latest: true
           cache: npm
 
       - run: npm ci
@@ -125,7 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 24 (current LTS)
+      - name: Use Node.js
         uses: actions/setup-node@v7
         with:
           node-version: 26
@@ -134,16 +142,15 @@ jobs:
       - name: Install the emulator and the s390x runtime
         run: |
           set -euo pipefail
+          for attempt in 1 2 3; do sudo apt-get update -qq && break || sleep 10; done
+          sudo apt-get install -y -qq qemu-user
+          # The s390x libraries go into a directory of their own. Installed into the
+          # system they must match the amd64 ones version for version, and the
+          # runner image and the ports mirror are regularly a few days apart.
           . /etc/os-release
-          # The existing sources carry no s390x; pinning them to amd64 keeps apt
-          # from looking for it there, and ports.ubuntu.com is where it lives.
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            sudo sed -i '/^Suites:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
-          else
-            sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
-          fi
-          sudo dpkg --add-architecture s390x
-          sudo tee /etc/apt/sources.list.d/s390x-ports.sources >/dev/null <<EOF
+          work=$(mktemp -d) root=/tmp/s390x-root
+          mkdir -p "$work/lists/partial" "$work/cache/partial" "$root/usr/lib"
+          cat > "$work/s390x.sources" <<EOF
           Types: deb
           URIs: http://ports.ubuntu.com/ubuntu-ports
           Suites: ${VERSION_CODENAME} ${VERSION_CODENAME}-updates
@@ -151,12 +158,14 @@ jobs:
           Architectures: s390x
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
-          for attempt in 1 2 3; do sudo apt-get update -qq && break || sleep 10; done
-          # The image ships its own build of the gcc runtime libraries under the
-          # archive's version string; apt counts swapping in the archive build (to
-          # pair it with the s390x copies) as a downgrade.
-          sudo apt-get install -y -qq --allow-downgrades \
-            qemu-user libc6:s390x libstdc++6:s390x libatomic1:s390x
+          apt=(apt-get -o APT::Architecture=s390x -o APT::Architectures::=s390x
+               -o Dir::Etc::sourcelist="$work/s390x.sources" -o Dir::Etc::sourceparts=-
+               -o Dir::State::lists="$work/lists" -o Dir::Cache="$work/cache")
+          for attempt in 1 2 3; do "${apt[@]}" update -qq && break || sleep 10; done
+          (cd "$work" && "${apt[@]}" download libc6 libstdc++6 libgcc-s1 libatomic1)
+          ln -sfn usr/lib "$root/lib"
+          for deb in "$work"/*.deb; do dpkg-deb -x "$deb" "$root"; done
+          echo "S390X_ROOT=$root" >> "$GITHUB_ENV"
 
       - name: Fetch Node's own s390x build
         run: |
@@ -176,7 +185,7 @@ jobs:
       - name: Prove the machine really is big-endian
         run: |
           set -euo pipefail
-          got=$(qemu-s390x -L / "$NODE_S390X" \
+          got=$(qemu-s390x -L "$S390X_ROOT" "$NODE_S390X" \
             -e 'process.stdout.write(process.arch + " " + require("os").endianness())')
           echo "reported: $got"
           [ "$got" = "s390x BE" ] || {
@@ -218,7 +227,7 @@ jobs:
           #                  s390x before it collects a single test
           #                  ("Bad escaped character in JSON"). Reproducible in
           #                  isolation, nothing to do with this codebase.
-          qemu-s390x -L / "$NODE_S390X" node_modules/vitest/vitest.mjs run \
+          qemu-s390x -L "$S390X_ROOT" "$NODE_S390X" node_modules/vitest/vitest.mjs run \
             --pool=threads \
             --testTimeout=300000 \
             --exclude "test/bench-*.test.ts" \
@@ -257,12 +266,13 @@ jobs:
         # The boundaries of what `engines: node >=20` promises: the oldest
         # supported line and the current release. The lines in between are
         # already covered by the full vitest suite in build-test.
-        node-version: [20, 26]
+        node-version: [20, '>=26']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
+          check-latest: true
       - uses: actions/download-artifact@v8
         with:
           name: dist
@@ -273,6 +283,37 @@ jobs:
         run: node test/smoke.cjs
       - name: Smoke test IIFE bundle without Node globals
         run: node test/smoke-browser.mjs
+
+  # What a TypeScript user compiles against: the published declarations, with no
+  # @types/node and no skipLibCheck, on the oldest compiler sofabgen's projects
+  # allow and on the newest.
+  smoke-types:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        typescript: ['5.0', latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Type-check a consumer
+        run: |
+          consumer=$(mktemp -d)
+          npm pack --ignore-scripts --pack-destination "$consumer"
+          cd "$consumer"
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install ./*.tgz "typescript@${{ matrix.typescript }}"
+          echo 'import * as sofab from "@sofa-buffers/corelib"; export const api = sofab;' > consumer.ts
+          npx tsc --version
+          npx tsc --strict --noEmit --target es2020 --lib es2020 --module nodenext --moduleResolution nodenext consumer.ts
 
   smoke-deno:
     needs: build
