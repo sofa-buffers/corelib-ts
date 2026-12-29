@@ -2,8 +2,8 @@
  * Generated-layer support: the float half of the ≠-default test for arrays
  * (MESSAGE_SPEC §2, CORELIB_PLAN §4.6).
  *
- * Floats round-trip bit for bit, so "equals its default" has to mean "has the
- * same bits as its default". The IEEE `===` of {@link elementsEqual} gets two
+ * Every float but a `NaN` round-trips bit for bit, so "equals its default" has to
+ * mean "has the same bits as its default". The IEEE `===` of {@link elementsEqual} gets two
  * cases wrong for a float array: `-0` equals `+0` (a `[-0, 1.5]` value would be
  * omitted as the default `[0, 1.5]` and come back as `+0`), and `NaN` differs
  * from itself (a NaN default would never be recognised). The comparison has no
@@ -34,8 +34,7 @@ function sameNaNBits(x: number, y: number): boolean {
  * Both element widths give the same verdict here. An `fp32` is held as a double
  * in this port, so the bits compared are those of the held double — and widening
  * a float32 to a double is injective on bit patterns, so that is the same verdict
- * as comparing the 32-bit patterns. The signaling-NaN raw-bytes path
- * ({@link fp32RawBytes}) is separate and untouched.
+ * as comparing the 32-bit patterns.
  *
  * The NaN payload comparison is only as exact as the container: a plain
  * `number[]` may canonicalise a NaN when it is stored (V8 does, to keep its hole

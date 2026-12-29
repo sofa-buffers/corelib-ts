@@ -135,6 +135,14 @@ byte is written. `String` and `Blob` still take any length up to `FIXLEN_MAX`
 (`0x7fffffff`); the typed `writeFp32` / `writeFp64` / `writeString` are correct
 by construction.
 
+A float keeps its exact bits on the wire, `-0`, the infinities and subnormals
+included, with one exception: **every `NaN` is written as the one canonical `NaN`**
+(§4.6), `0x7FC00000` for an `fp32` and `0x7FF8000000000000` for an `fp64`. That
+holds for scalars and array elements and for every writer that can take a float,
+the raw ones (`writeFp32Bits`, `writeFp32ArrayRaw`, `writeFixlen`) included; an
+installed `Kernel` carries the same obligation. The decoder accepts every `NaN`
+pattern.
+
 `writeString(id, text, maxlen)` takes an optional bound in UTF-8 bytes — a
 generated encoder passes its schema's `maxlen`, the codec holds none. A string
 whose UTF-8 encoding is longer throws `ARGUMENT` before a byte of the field is
@@ -655,11 +663,11 @@ Who owns the bytes:
   | handle | where | how many |
   |---|---|---|
   | `DataView` over the **output buffer** | `Kernel`, bulk `fp32` / `fp64` arrays | one per bulk call, and only from 64 `fp32` / 16 `fp64` elements up |
+  | `Uint8Array` over a **float source** | `Kernel`, `writeFp32Array` from a `Float32Array` / `writeFp64Array` from a `Float64Array` | one per bulk call instead of the `DataView`, and only from 17 `fp32` / 16 `fp64` elements up: the elements are copied as a block |
   | `DataView` over the **fed chunk** | `IStream`, bulk float array reads | one per chunk, on the first run in it that clears the same thresholds |
   | `subarray` of the caller's payload | `OStream.writeRaw`, as `set`'s source | one per copied piece, only when the payload does not fit the buffer |
   | `Uint32Array` over a **64-bit destination** | `IStream`, an array handed a `BigUint64Array` / `BigInt64Array` | one per array |
   | `Uint32Array` over a **64-bit source** | `Kernel`, `writeUnsignedArray` / `writeSignedArray` from one | one per bulk call |
-  | `Uint32Array` + `DataView` over an **`fp32` source** and the output | `Kernel`, `writeFp32Array` from a `Float32Array` | one pair per bulk call, at **every** length |
   | `Uint32Array` over an **`fp32` source** | `OStream`, `writeFp32Array` from a `Float32Array` that does not fit the buffer | one per call, however many flushes it spans |
 
   Each addresses storage **you** supplied, each is sized by that storage and never by
@@ -670,17 +678,13 @@ Who owns the bytes:
 
   A **scalar** float, a float array below the element threshold, and a float array fed
   in chunks too small to hold a long run all build no handle at all: they go through a
-  shared 8-byte scratch word, which is fixed state. The one exception is the two `fp32`-source
-  rows — an `fp32` array whose source *is* a `Float32Array` already holds the wire words,
-  and copying them is what keeps a signaling NaN intact (§4.6/§6.5), so those handles
-  are built at any length rather than past a threshold. Streamed through a buffer too
-  small for the whole array, the words still go out as words — through the
-  `Uint32Array` alone, stored with shifts — so a small buffer gives the same bytes as
-  a large one (§5.1.4). `heap-free-codec.test.ts` asserts
-  every count in this table exactly, including the short runs that allocate nothing,
-  the element one under the threshold, and the two-element `Float32Array` that builds
-  the pair anyway. The thresholds and what they were derived from are on
-  `FP32_HANDLE_MIN` / `FP64_HANDLE_MIN` in the API documentation.
+  shared 8-byte scratch word, which is fixed state. The one exception is the
+  `fp32`-source row: a `Float32Array` streamed through a buffer too small for the whole
+  array is read as words through that view at any length. `heap-free-codec.test.ts`
+  asserts every count in this table exactly, including the short runs that allocate
+  nothing and the element one under the threshold. The thresholds and what they were
+  derived from are on `FP32_HANDLE_MIN`, `FP32_COPY_MIN` and `FP64_HANDLE_MIN` in the API
+  documentation.
 - **The bulk array hand-off borrows your destination until `arrayEnd`.**
   `Visitor.arrayBulk` hands the decoder the array, `Long[]` or typed array it should
   fill for one array field; the decoder writes into it ascending from index 0 and
@@ -735,8 +739,8 @@ Who owns the bytes:
   `fp32ArrayBitsEqual` and `fp64ArrayBitsEqual` are the same compare for a
   `Float32Array` and a `Float64Array` pair, one function per container so the loop
   stays monomorphic (what generated code calls); `fp32RawBytes` turns the
-  32-bit word `Visitor.fp32` hands over back into the four wire bytes a generated
-  message keeps beside an `fp32` it cannot re-encode from a `number` (§6.5).
+  32-bit word `Visitor.fp32` hands over back into the four received wire bytes, which
+  a generated message may keep beside an `fp32` `NaN`.
 
 - **Decoding into a destination that already holds a message overwrites that
   message's storage.** Each of the four collectors takes a `reuse()` before its

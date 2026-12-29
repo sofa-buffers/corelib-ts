@@ -958,8 +958,8 @@ export class DecoderState {
         // array drain below reads enough floats from one chunk to amortize it.
         const lo = u32le(input, i);
         if (want === 4) {
-          // The bits are what came off the wire; §6.5 needs the value *and* them,
-          // because a double cannot carry an fp32 signaling NaN.
+          // The bits are what came off the wire, handed over beside the value because
+          // a double cannot carry an fp32 signaling NaN.
           this.cur.fp32?.(this.id, fp32FromBits(lo), lo);
         } else {
           this.cur.fp64?.(this.id, fp64FromBits(lo, u32le(input, i + 4)));

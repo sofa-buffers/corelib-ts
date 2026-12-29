@@ -48,6 +48,12 @@ import { jsKernel } from "./js.js";
  * (#106). The check is one store, one load and one compare on the `bigint`
  * branch (`splitU64` / `splitI64`); the `number` fast paths are already gated
  * on the domain and pay nothing.
+ *
+ * **The two packers have one such obligation too: every `NaN` element goes out as
+ * the canonical `NaN`** (CORELIB_PLAN §4.6 — `0x7FC00000` for an fp32,
+ * `0x7FF8000000000000` for an fp64), whatever its bits in the source. Every other
+ * element keeps its exact bits. The stream classes do not look at the elements of a
+ * run they hand to a kernel.
  */
 export interface Kernel {
   /** A short identifier, surfaced in diagnostics and the parity tests. */
@@ -67,10 +73,10 @@ export interface Kernel {
     pos: number,
   ): number;
 
-  /** Pack each element as a little-endian fp32 (4 bytes). */
+  /** Pack each element as a little-endian fp32 (4 bytes), any `NaN` as the canonical one. */
   packFp32Array(values: ArrayLike<number>, out: Uint8Array, pos: number): number;
 
-  /** Pack each element as a little-endian fp64 (8 bytes). */
+  /** Pack each element as a little-endian fp64 (8 bytes), any `NaN` as the canonical one. */
   packFp64Array(values: ArrayLike<number>, out: Uint8Array, pos: number): number;
 }
 

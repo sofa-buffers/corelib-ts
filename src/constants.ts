@@ -155,10 +155,10 @@ export const MIN_OUTPUT_BUFFER = 1;
  * it).
  *
  * On Node 24, building the handle costs ~129 ns and it saves ~1.9 ns per `fp32`
- * (4.11 → 2.23 ns writing, 3.27 → 1.46 ns reading including the raw bits §6.5
- * needs), so it breaks even around 68 elements. Below the threshold the shared
- * scratch word wins and no handle is built at all — which is why a message with one
- * float, or a two-element array, allocates nothing.
+ * (4.11 → 2.23 ns writing, 3.27 → 1.46 ns reading including the raw bits), so it
+ * breaks even around 68 elements. Below the threshold the shared scratch word wins
+ * and no handle is built at all — which is why a message with one float, or a
+ * two-element array, allocates nothing.
  *
  * End to end on a 1000-element array (Callgrind, `bench/run_callgrind.sh`, Ir/op):
  * encoding costs 195.3 → 28.0 instructions per `fp32` and 182.2 → 25.8 per `fp64`;
@@ -169,6 +169,18 @@ export const MIN_OUTPUT_BUFFER = 1;
  * @internal
  */
 export const FP32_HANDLE_MIN = 64;
+
+/**
+ * Elements a `Float32Array` needs before the encoder copies it as a block, through one
+ * `Uint8Array` over it. The copy pays for its handle far below
+ * {@link FP32_HANDLE_MIN}: a run of 32 costs 1452 instructions with it and 2334
+ * without (Callgrind, Node 24). The bound is the first length past 64 bytes, because
+ * V8 keeps a typed array of up to 64 bytes inside its own object, and reading its
+ * `buffer` would move it out.
+ *
+ * @internal
+ */
+export const FP32_COPY_MIN = 17;
 
 /**
  * The `fp64` twin of {@link FP32_HANDLE_MIN}. A double saves far more per element —
