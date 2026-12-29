@@ -8,15 +8,62 @@
  */
 
 import { argumentError } from "../errors.js";
-import { FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../constants.js";
+import { FP32_COPY_MIN, FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../constants.js";
 import { HI, LO, S_U32, splitI64, splitU64 } from "../varint/bits64.js";
 import { encodeVarintLoHi, encodeVarintNum } from "../varint/leb128.js";
-import { packFp32, packFp64, toBigInt } from "../varint/num64.js";
+import {
+  packFp32Unchecked,
+  packFp64Unchecked,
+  patchFp32NaNs,
+  patchFp64NaNs,
+  toBigInt,
+} from "../varint/num64.js";
 import { encodeZigzagVarintLoHi } from "../varint/zigzag.js";
 import type { Kernel } from "./kernel.js";
 
 // Largest signed magnitude whose zig-zag (|v|*2) stays an exact integer.
 const SIGNED_FAST_MAX = 0x10_0000_0000_0000; // 2^52
+
+// Every `NaN` goes out in its canonical encoding (CORELIB_PLAN §4.6), and an array
+// almost never holds one, so the packers below test a whole run instead of each
+// element: they add the elements up, and a sum with a `NaN` in it is a `NaN`. Only
+// then does a second pass look for a `NaN` among the written elements and overwrite
+// it: the bytes of every other element are already right. A sum can also be a `NaN`
+// without one in the run (`+inf` and `-inf`, or fp64 values that overflow both ways);
+// the second pass then finds nothing to change.
+//
+// Callgrind, Node 24, Ir per element of a 1,000-element run: an fp64 `number[]` costs
+// 20.6 without any test, 21.2 with the sum, and 44.1 with a branch per element. A
+// typed array is summed first and then copied as a block, 9.9 (fp32) and 8.9 (fp64)
+// against 23.9 and 23.6 for the element loop without a test; a branchless select per
+// element is 27.9. The second pass adds 15 to that.
+
+/**
+ * True when `values` may hold a `NaN`; never false when it does. Eight elements per
+ * step, because the loop overhead is most of the cost of a scan.
+ */
+function mayHoldNaN(values: Float32Array | Float64Array): boolean {
+  const n = values.length;
+  const n8 = n & ~7;
+  let i = 0;
+  for (; i < n8; i += 8) {
+    const s =
+      values[i]! +
+      values[i + 1]! +
+      values[i + 2]! +
+      values[i + 3]! +
+      values[i + 4]! +
+      values[i + 5]! +
+      values[i + 6]! +
+      values[i + 7]!;
+    if (s !== s) return true;
+  }
+  for (; i < n; i++) {
+    const v = values[i]!;
+    if (v !== v) return true;
+  }
+  return false;
+}
 
 /**
  * The default, pure-TypeScript {@link Kernel} — active until {@link setKernel}
@@ -159,10 +206,11 @@ export const jsKernel: Kernel = {
     return pos;
   },
 
-  // Both float packers take one `DataView` over the destination *once the run is
-  // long enough to pay for it* — the language-forced handle of CORELIB_PLAN §6.6.2,
-  // and the only way to place an IEEE-754 value at a byte offset. It carries no
-  // message bytes (the storage is the caller's) and no wire number sizes it.
+  // A long run from a typed array of the same width is copied as a block, through one
+  // `Uint8Array` over the source. Any other long run takes one `DataView` over the
+  // destination, once it is long enough to pay for it. Both are language-forced
+  // handles of CORELIB_PLAN §6.6.2: they carry no message bytes (the storage is the
+  // caller's) and no wire number sizes them.
   //
   // The threshold is arithmetic, not taste. Measured on Node 24:
   // `new DataView(buf.buffer, off, len)` costs **129 ns**, while the handle saves
@@ -171,68 +219,65 @@ export const jsKernel: Kernel = {
   // wins, and a two-element array through a handle is a pessimisation.
   packFp32Array(values, out, pos) {
     const n = values.length;
-    // A `Float32Array` source already HOLDS the 32-bit wire words, so they are
-    // copied rather than read: `values[i]` widens each element to a double, and
-    // widening a SIGNALING NaN quiets it (0x7f800001 comes back 0x7fc00001), so
-    // reading the values is exactly how an fp32 payload gets lost (§4.6/§6.5).
-    // Going through the words is bit-exact for every value, not only NaNs, and it
-    // removes any need for a caller to carry the wire bytes beside the numbers.
+    let p = pos;
+    let sum = 0;
+    // One loop per container: the element load in each then sees one array layout.
     if (values instanceof Float32Array) {
-      // A short run needs no handle at all. Only a NaN can lose bits in the
-      // widening (every other fp32 narrows back exactly through the scratch), so
-      // the element is read as a value and the word view is built only when a
-      // NaN is actually met: touching `values.buffer` moves a small, on-heap
-      // typed array's storage off the heap, and a view plus a `DataView` per
-      // 5-element array cost more than the elements themselves.
-      if (n < FP32_HANDLE_MIN) {
-        let w: Uint32Array | null = null;
-        for (let i = 0; i < n; i++) {
-          const v = values[i]!;
-          if (v === v) {
-            pos = packFp32(out, pos, v);
-            continue;
-          }
-          if (w === null) w = new Uint32Array(values.buffer, values.byteOffset, n);
-          const x = w[i]!;
-          out[pos] = x;
-          out[pos + 1] = x >>> 8;
-          out[pos + 2] = x >>> 16;
-          out[pos + 3] = x >>> 24;
-          pos += 4;
-        }
-        return pos;
+      if (n >= FP32_COPY_MIN && LO === 0) {
+        // The source already holds the wire bytes on a little-endian host. Scanned
+        // before the copy, so the verdict is on the values the caller passed.
+        const suspect = mayHoldNaN(values);
+        out.set(new Uint8Array(values.buffer, values.byteOffset, n * 4), pos);
+        return suspect ? patchFp32NaNs(out, pos, pos + n * 4) : pos + n * 4;
       }
-      const w = new Uint32Array(values.buffer, values.byteOffset, n);
+      // Short, or a big-endian host: no handle. `values.buffer` stays untouched, because
+      // reading it moves a small on-heap typed array's storage off the heap.
+      for (let i = 0; i < n; i++) {
+        const v = values[i]!;
+        sum += v;
+        p = packFp32Unchecked(out, p, v);
+      }
+    } else if (n < FP32_HANDLE_MIN) {
+      for (let i = 0; i < n; i++) {
+        const v = values[i]!;
+        sum += v;
+        p = packFp32Unchecked(out, p, v);
+      }
+    } else {
       const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
       for (let i = 0; i < n; i++) {
-        dv.setUint32(pos, w[i]!, true);
-        pos += 4;
+        const v = values[i]!;
+        sum += v;
+        dv.setFloat32(p, v, true);
+        p += 4;
       }
-      return pos;
     }
-    if (n < FP32_HANDLE_MIN) {
-      for (let i = 0; i < n; i++) pos = packFp32(out, pos, values[i]!);
-      return pos;
-    }
-    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
-    for (let i = 0; i < n; i++) {
-      dv.setFloat32(pos, values[i]!, true);
-      pos += 4;
-    }
-    return pos;
+    return sum === sum ? p : patchFp32NaNs(out, pos, p);
   },
 
   packFp64Array(values, out, pos) {
     const n = values.length;
+    let p = pos;
+    let sum = 0;
     if (n < FP64_HANDLE_MIN) {
-      for (let i = 0; i < n; i++) pos = packFp64(out, pos, values[i]!);
-      return pos;
+      for (let i = 0; i < n; i++) {
+        const v = values[i]!;
+        sum += v;
+        p = packFp64Unchecked(out, p, v);
+      }
+    } else if (LO === 0 && values instanceof Float64Array) {
+      const suspect = mayHoldNaN(values);
+      out.set(new Uint8Array(values.buffer, values.byteOffset, n * 8), pos);
+      return suspect ? patchFp64NaNs(out, pos, pos + n * 8) : pos + n * 8;
+    } else {
+      const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+      for (let i = 0; i < n; i++) {
+        const v = values[i]!;
+        sum += v;
+        dv.setFloat64(p, v, true);
+        p += 8;
+      }
     }
-    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
-    for (let i = 0; i < n; i++) {
-      dv.setFloat64(pos, values[i]!, true);
-      pos += 8;
-    }
-    return pos;
+    return sum === sum ? p : patchFp64NaNs(out, pos, p);
   },
 };

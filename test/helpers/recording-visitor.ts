@@ -41,8 +41,8 @@ export class TranscodeVisitor implements Visitor {
 
   /**
    * Array elements arrive only here. `fp32` takes the **bits** destination rather
-   * than the value one: re-encoding a transcode must reproduce the wire exactly,
-   * and a signaling NaN read as a value comes back quiet (§4.6/§6.5).
+   * than the value one, so a transcode drives the raw-bits writers. They reproduce the
+   * wire exactly except for a NaN, which goes out as the canonical one (§4.6).
    */
   arrayBulk(_id: number, kind: ArrayKind, count: number): ArrayTarget | null {
     const a = this.array!;
@@ -66,8 +66,7 @@ export class TranscodeVisitor implements Visitor {
     this.out.writeSigned(id, value);
   }
   fp32(id: number, _value: number, bits: number): void {
-    // Re-emit the raw wire bits verbatim: writeFp32(value) would re-quantize a
-    // signaling NaN through setFloat32 and quiet it (§4.6/§6.5).
+    // The raw-bits writer, for the same reason as in arrayBulk.
     this.out.writeFp32Bits(id, bits);
   }
   fp64(id: number, value: number): void {
@@ -90,7 +89,7 @@ export class TranscodeVisitor implements Visitor {
     if (a.kind === ArrayKind.Unsigned) this.out.writeUnsignedArray(id, a.vals);
     else if (a.kind === ArrayKind.Signed) this.out.writeSignedArray(id, a.vals);
     else if (a.kind === ArrayKind.Fp32) {
-      // Bit-exact re-emit from the raw element words (preserves an sNaN element).
+      // Re-emit from the raw element words.
       const words = a.words ?? new Uint32Array(0);
       const payload = new Uint8Array(words.length * 4);
       const dv = new DataView(payload.buffer);

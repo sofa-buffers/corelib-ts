@@ -11,9 +11,9 @@
  * the strict-UTF-8 pair (`INVALID` on decode, `ARGUMENT` on encode).
  *
  * `writeFixlen` is the byte-level entry point — the one writer that takes the
- * subtype from the caller instead of picking it — and is what the documented
- * bit-exact transcode path uses (`Visitor.fp32`'s `bits` → `writeFp32Bits(id, bits`,
- * Fp32)`). It validated only the length ceiling (corelib-ts#110), so a caller
+ * subtype from the caller instead of picking it — and is what a raw-bits transcode
+ * may use (`fp32RawBytes` of `Visitor.fp32`'s `bits`; the payload goes out as given,
+ * any `NaN` as the canonical one). It validated only the length ceiling (corelib-ts#110), so a caller
  * handing over a wrongly sized slice got silently malformed output instead of
  * an error. The typed writers (`writeFp32`, `writeFp64`, `writeString`,
  * `writeBlob`) are correct by construction and are unaffected.

@@ -63,11 +63,18 @@ import {
   varintSizeNum,
 } from "../varint/leb128.js";
 import {
+  FP32_NAN,
+  FP64_NAN_HI,
   fp32Bits,
   fp64BitsHi,
   fp64BitsLo,
+  isFp32NaN,
+  isFp64NaN,
   packFp32,
+  packFp32Bits,
   packFp64,
+  packFp64Bits,
+  patchFp32NaNs,
   toBigInt,
 } from "../varint/num64.js";
 import { encodeZigzagVarintLoHi } from "../varint/zigzag.js";
@@ -89,6 +96,43 @@ function stringLengthError(len: number, maxlen: number): Error {
   return len > maxlen
     ? argumentError(`string length ${len} bytes exceeds maxlen ${maxlen}`)
     : argumentError(`fixlen length ${len} exceeds ${FIXLEN_MAX}`);
+}
+
+/** Four little-endian bytes of `data` at `i`, as one 32-bit word. */
+function wordAt(data: Uint8Array, i: number): number {
+  return data[i]! | (data[i + 1]! << 8) | (data[i + 2]! << 16) | (data[i + 3]! << 24);
+}
+
+/**
+ * True when a raw fp32 array payload may hold a `NaN`; never false when it does.
+ * Looks at the top byte of each element only: seven exponent bits set means a `NaN`,
+ * an infinity or a value of `2^127` and up, and the caller tells them apart.
+ */
+function mayHoldFp32NaN(payload: Uint8Array): boolean {
+  const n = payload.length;
+  if (n >= 64) return mayHoldFp32NaNLong(payload);
+  for (let i = 3; i < n; i += 4) if ((payload[i]! & 0x7f) === 0x7f) return true;
+  return false;
+}
+
+/**
+ * {@link mayHoldFp32NaN} for a long payload: four elements per step and no early
+ * exit, 13.1 Ir per element where the loop above needs 22.0 (Callgrind, Node 24).
+ * Adding 1 carries seven set exponent bits into bit 7.
+ */
+function mayHoldFp32NaNLong(payload: Uint8Array): boolean {
+  const n = payload.length;
+  let top = 0;
+  let i = 3;
+  for (; i < n - 12; i += 16) {
+    top |=
+      ((payload[i]! & 0x7f) + 1) |
+      ((payload[i + 4]! & 0x7f) + 1) |
+      ((payload[i + 8]! & 0x7f) + 1) |
+      ((payload[i + 12]! & 0x7f) + 1);
+  }
+  for (; i < n; i += 4) top |= (payload[i]! & 0x7f) + 1;
+  return (top & 0x80) !== 0;
 }
 
 /**
@@ -433,7 +477,14 @@ export class OStream implements ByteSink {
     this.putVarintNum(value ? 1 : 0);
   }
 
-  /** Write an IEEE-754 32-bit float field. */
+  /**
+   * Write an IEEE-754 32-bit float field.
+   *
+   * Every float writer of this class keeps the exact bits of every value but a `NaN`,
+   * and writes every `NaN` — any sign, quiet or signaling, any payload — as the one
+   * canonical encoding (CORELIB_PLAN §4.6): `0x7FC00000` for an fp32,
+   * `0x7FF8000000000000` for an fp64.
+   */
   writeFp32(id: number, value: number): void {
     this.fixlenHead(id, 4, FixlenSubtype.Fp32);
     this.putFp32(value);
@@ -444,19 +495,16 @@ export class OStream implements ByteSink {
    * bytes as one 32-bit word, which is exactly what {@link Visitor.fp32} delivers
    * as `bits`.
    *
-   * This is the re-encode half of the bit-exactness rule (CORELIB_PLAN §6.5). A JS
-   * `number` is a 64-bit double, and widening an fp32 **signaling** NaN into one
-   * quiets it, so re-encoding through {@link writeFp32} cannot reproduce such a
-   * payload; the bits go out verbatim here, so decode → re-encode is byte-for-byte
-   * for every fp32 value, sNaN included. §6.5 requires this path of every
-   * double-only target, and names it: "a 32-bit bits accessor".
+   * The bits go out as they are, except those of a `NaN`: every `NaN` is written as
+   * the canonical one, so this gives the same bytes as {@link writeFp32} of the
+   * value the bits stand for.
    */
   writeFp32Bits(id: number, bits: number): void {
     this.fixlenHead(id, 4, FixlenSubtype.Fp32);
     this.putFp32Bits(bits >>> 0);
   }
 
-  /** Write an IEEE-754 64-bit double field. */
+  /** Write an IEEE-754 64-bit double field; any `NaN` as the canonical one, see {@link writeFp32}. */
   writeFp64(id: number, value: number): void {
     this.fixlenHead(id, 8, FixlenSubtype.Fp64);
     this.putFp64(value);
@@ -543,6 +591,9 @@ export class OStream implements ByteSink {
    *   read (§4.6);
    * * `String` / `Blob` take any length up to `FIXLEN_MAX`.
    *
+   * The payload goes out as given, except that an `Fp32` / `Fp64` payload holding a
+   * `NaN` is written as the canonical one (see {@link writeFp32}).
+   *
    * The typed writers ({@link writeFp32}, {@link writeFp64},
    * {@link writeString}) are correct by construction and go straight to the
    * header; only {@link writeBlob}, whose subtype is unconstrained anyway,
@@ -567,7 +618,10 @@ export class OStream implements ByteSink {
       throw argumentError(`fixlen length ${data.length} exceeds ${FIXLEN_MAX}`);
     }
     this.fixlenHead(id, data.length, subtype);
-    this.writeRaw(data);
+    // A float payload goes out through the word writers, which hold the `NaN` rule.
+    if (subtype === FixlenSubtype.Fp32) this.putFp32Bits(wordAt(data, 0));
+    else if (subtype === FixlenSubtype.Fp64) this.putFp64Bits(wordAt(data, 0), wordAt(data, 4));
+    else this.writeRaw(data);
   }
 
   // --- arrays -------------------------------------------------------------
@@ -711,11 +765,10 @@ export class OStream implements ByteSink {
     }
   }
 
-  /** Write an array of IEEE-754 32-bit floats. */
+  /** Write an array of IEEE-754 32-bit floats; any `NaN` as the canonical one, see {@link writeFp32}. */
   writeFp32Array(id: number, values: ArrayLike<number>): void {
-    // A Float32Array holds the wire words already, and reading them as numbers
-    // would quiet a signaling NaN (§6.5), so it takes a route that copies words
-    // on every path, streamed included (corelib-ts#185). Split off here, at the
+    // A Float32Array holds the wire words already, so a streamed one goes out word by
+    // word, at two thirds of the cost of the number loop below. Split off here, at the
     // entry, rather than as a branch beside the number loop below: an inlined
     // `instanceof` has a runtime-call slow path, and past it TurboFan no longer
     // trusts the maps it knew, so that loop re-checked `values` and `this` and
@@ -738,11 +791,11 @@ export class OStream implements ByteSink {
   }
 
   /**
-   * Write an fp32 array from its raw little-endian element payload. The bytes
-   * are emitted verbatim — no per-element `setFloat32` — so a signaling NaN
-   * survives bit-for-bit (§4.6), which {@link writeFp32Array} cannot guarantee
-   * because it re-quantizes each JS `number`. `payload.length` must be a
-   * multiple of 4; the element count is `payload.length / 4`.
+   * Write an fp32 array from its raw little-endian element payload. The bytes are
+   * copied as they are, except that every `NaN` goes out as the canonical one (see
+   * {@link writeFp32}).
+   * `payload.length` must be a multiple of 4; the element count is
+   * `payload.length / 4`.
    */
   writeFp32ArrayRaw(id: number, payload: Uint8Array): void {
     if ((payload.length & 3) !== 0) {
@@ -752,10 +805,11 @@ export class OStream implements ByteSink {
     }
     this.arrayHead(id, WireType.ArrayFixlen, payload.length >> 2);
     this.putVarintNum(4 * 8 + FixlenSubtype.Fp32);
-    this.writeRaw(payload);
+    if (mayHoldFp32NaN(payload)) this.writeFp32RawChecked(payload);
+    else this.writeRaw(payload);
   }
 
-  /** Write an array of IEEE-754 64-bit doubles. */
+  /** Write an array of IEEE-754 64-bit doubles; any `NaN` as the canonical one, see {@link writeFp32}. */
   writeFp64Array(id: number, values: ArrayLike<number>): void {
     this.arrayHead(id, WireType.ArrayFixlen, values.length);
     // A fixlen array always carries its fixlen_word — even when empty (§4.8) —
@@ -1007,23 +1061,18 @@ export class OStream implements ByteSink {
   }
 
   /**
-   * Write the 4 little-endian bytes of an fp32 held as a 32-bit word (§4.6) — the
-   * path {@link OStream.writeFp32Bits} takes, and the tail of
+   * Write the 4 little-endian bytes of an fp32 held as a 32-bit word (§4.6), any
+   * `NaN` as the canonical one — the path the raw-bits writers take, and the tail of
    * {@link OStream.putFp32Slow}.
    */
   private putFp32Bits(bits: number): void {
     if (this.buf.length - this.pos >= 4) {
-      const buf = this.buf;
-      let p = this.pos;
-      buf[p++] = bits & 0xff;
-      buf[p++] = (bits >>> 8) & 0xff;
-      buf[p++] = (bits >>> 16) & 0xff;
-      buf[p++] = bits >>> 24;
-      this.pos = p;
+      this.pos = packFp32Bits(this.buf, this.pos, bits);
       return;
     }
     // Too narrow for four contiguous bytes: split across flushes, byte by byte
     // (this port declares MIN_OUTPUT_BUFFER = 1, so it splits atomic units too).
+    if (isFp32NaN(bits)) bits = FP32_NAN;
     this.putByte(bits & 0xff);
     this.putByte((bits >>> 8) & 0xff);
     this.putByte((bits >>> 16) & 0xff);
@@ -1031,10 +1080,8 @@ export class OStream implements ByteSink {
   }
 
   /**
-   * {@link writeFp32Array} for a `Float32Array` source: its own 32-bit words go
-   * out, never a `number`, which is what keeps a signaling NaN intact (§6.5) —
-   * on the bulk path (the kernel copies words too) and on the streamed one alike,
-   * so a small buffer produces the one-shot bytes (§5.1.4).
+   * {@link writeFp32Array} for a `Float32Array` source, whose own 32-bit words are
+   * what the streamed path sends out.
    *
    * Kept to the header and the bulk call, the streaming loop in its own method:
    * with the loop in this body an 8-element one-shot array cost +416 Ir/op
@@ -1052,11 +1099,13 @@ export class OStream implements ByteSink {
 
   /**
    * The streamed half of {@link writeFp32Words}: one `Uint32Array` over the
-   * source per call, the same handle the bulk kernel takes (§6.6.2); reading it gives each word's value whatever the
-   * host byte order, and the shifts below store it little-endian. The words go
-   * out one run per stretch of free buffer, with `buf`/`pos` in locals, and the
-   * split points are {@link putFp32}'s: drain when fewer than 4 bytes are free,
-   * split an element byte by byte only when the buffer itself is narrower than 4.
+   * source per call (§6.6.2); reading it gives each word's value whatever the host
+   * byte order, and the shifts below store it little-endian. The canonical
+   * `NaN` is a literal in that loop, not {@link FP32_NAN}: in the built bundle that is a
+   * `var` the JIT loads each time, 7 Ir more per element. The words go out one run per
+   * stretch of free buffer, with `buf`/`pos` in locals, and the split points are
+   * {@link putFp32}'s: drain when fewer than 4 bytes are free, split an element byte by
+   * byte only when the buffer itself is narrower than 4.
    */
   private putFp32Words(values: Float32Array): void {
     const w = new Uint32Array(values.buffer, values.byteOffset, values.length);
@@ -1072,7 +1121,8 @@ export class OStream implements ByteSink {
       let p = this.pos;
       const end = Math.min(n, i + ((buf.length - p) >> 2));
       for (; i < end; i++) {
-        const b = w[i]!;
+        let b = w[i]!;
+        if ((b & 0x7fffffff) > 0x7f800000) b = 0x7fc00000;
         buf[p] = b & 0xff;
         buf[p + 1] = (b >>> 8) & 0xff;
         buf[p + 2] = (b >>> 16) & 0xff;
@@ -1081,6 +1131,22 @@ export class OStream implements ByteSink {
       }
       this.pos = p;
     }
+  }
+
+  /**
+   * The payload of {@link writeFp32ArrayRaw} when it may hold a `NaN`: a block copy
+   * with every `NaN` overwritten after it, or element by element when the payload does
+   * not fit the buffer. A method of its own, because in the caller's body it cost a
+   * short array without a `NaN` 43%.
+   */
+  private writeFp32RawChecked(payload: Uint8Array): void {
+    const n = payload.length;
+    if (!this.reserveBulk(n)) {
+      for (let i = 0; i < n; i += 4) this.putFp32Bits(wordAt(payload, i));
+      return;
+    }
+    this.buf.set(payload, this.pos);
+    this.pos = patchFp32NaNs(this.buf, this.pos, this.pos + n);
   }
 
   /** Write the 8 little-endian bytes of an fp64 (§4.6) — see {@link putFp32}. */
@@ -1099,8 +1165,23 @@ export class OStream implements ByteSink {
     }
     // Both halves are read out *before* the first byte goes out, for the reason
     // in putFp32Slow: a flush between them reaches re-entrant caller code.
-    const lo = fp64BitsLo(value);
-    const hi = fp64BitsHi(value);
+    this.putFp64Bits(fp64BitsLo(value), fp64BitsHi(value));
+  }
+
+  /**
+   * Write the 8 little-endian bytes of an fp64 held as two 32-bit words (§4.6), any
+   * `NaN` as the canonical one. The fp64 twin of {@link putFp32Bits}.
+   */
+  private putFp64Bits(lo: number, hi: number): void {
+    if (this.buf.length - this.pos >= 8) {
+      this.pos = packFp64Bits(this.buf, this.pos, lo, hi);
+      return;
+    }
+    // Too narrow for eight contiguous bytes: see putFp32Bits.
+    if (isFp64NaN(lo, hi)) {
+      lo = 0;
+      hi = FP64_NAN_HI;
+    }
     this.putByte(lo & 0xff);
     this.putByte((lo >>> 8) & 0xff);
     this.putByte((lo >>> 16) & 0xff);

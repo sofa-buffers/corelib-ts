@@ -1,26 +1,18 @@
 /**
- * §4.6: float payloads round-trip **bit-for-bit** — the corelib never inspects
- * or normalizes a value, so every float, *including a signaling NaN*, survives
- * decode → re-encode unchanged.
+ * §4.6: the received bits of an `fp32` reach the visitor unchanged, a signaling `NaN`
+ * included, and a re-encode keeps the bits of every value but a `NaN`, which goes out
+ * in its canonical encoding.
  *
- * The hard case (issue #66 / Crucible F-0031) is an fp32 **signaling** NaN
- * (`0x7F800001`). A JS `number` is a 64-bit double, and widening an fp32 sNaN
- * into a double quiets it (sets the is-quiet bit 22 → `0x7FC00001`). So a
- * bit-exact round-trip cannot go through the `value` a visitor receives; it must
- * carry the raw wire bits ({@link Visitor.fp32}'s `bits` — the "32-bit bits
- * accessor" §6.5 names — re-emitted with {@link OStream.writeFp32Bits} /
- * {@link OStream.writeFp32ArrayRaw}). fp64 has no such hazard — a double holds all
- * 64 bits verbatim — so it is the control.
+ * The bits channel exists because of one value kind: an fp32 **signaling** NaN
+ * (`0x7F800001`). A JS `number` is a 64-bit double, and widening an fp32 sNaN into a
+ * double quiets it (sets the is-quiet bit 22 → `0x7FC00001`), so only
+ * {@link Visitor.fp32}'s `bits` shows what was received. Those bits no longer matter to
+ * a re-encode: `test/canonical-nan.test.ts` holds the encoder's half of the rule.
  */
 
 import { describe, expect, it } from "vitest";
-import {
-  FixlenSubtype,
-  IStream,
-  OStream,
-  decode,
-  fp32RawBytes,
-  type Visitor, growingOStream } from "../src/index.js";
+import { IStream, decode, fp32RawBytes, type Visitor, growingOStream } from "../src/index.js";
+import { arrayWire, payloadOf, scalarWire } from "./helpers/float-wire.js";
 import { bytesToHex } from "./helpers/hex.js";
 import { TranscodeVisitor } from "./helpers/recording-visitor.js";
 
@@ -29,8 +21,14 @@ const FP32_SNAN = Uint8Array.of(0x01, 0x00, 0x80, 0x7f); // 0x7F800001 (signalin
 const FP32_QNAN = Uint8Array.of(0x01, 0x00, 0xc0, 0x7f); // 0x7FC00001 (quiet)
 const FP32_NEG_QNAN = Uint8Array.of(0x00, 0x00, 0xc0, 0xff); // 0xFFC00000
 const FP32_NORMAL = Uint8Array.of(0xd0, 0x0f, 0x49, 0x40); // ~3.14159
-// fp64 signaling NaN 0x7FF0000000000001, little-endian.
-const FP64_SNAN = Uint8Array.of(0x01, 0, 0, 0, 0, 0, 0xf0, 0x7f);
+// The same four as words, and the one encoding of a NaN.
+const SNAN = 0x7f800001;
+const NANS = [SNAN, 0x7fc00001, 0xffc00000];
+const NORMAL = 0x40490fd0;
+const CANONICAL = 0x7fc00000;
+// fp64 signaling NaN, and the one encoding of a NaN.
+const SNAN64 = 0x7ff0000000000001n;
+const CANONICAL64 = 0x7ff8000000000000n;
 
 /** Decode `bytes` in one shot (contiguous fast path) into `visitor`. */
 function decodeWhole(bytes: Uint8Array, visitor: Visitor): void {
@@ -55,56 +53,38 @@ function roundtrip(wire: Uint8Array, drive: (b: Uint8Array, v: Visitor) => void)
   return out.bytes();
 }
 
-describe("fp32 float payloads round-trip bit-for-bit (§4.6; #66)", () => {
+describe("float payloads round-trip bit-for-bit, a NaN canonically (§4.6)", () => {
   for (const [name, drive] of DRIVERS) {
     describe(name, () => {
-      it("preserves a scalar signaling NaN (not quieted to 0x7FC00001)", () => {
-        const os = growingOStream();
-        os.writeFixlen(7, FP32_SNAN, FixlenSubtype.Fp32);
-        const wire = os.bytes();
-
-        expect(bytesToHex(roundtrip(wire, drive))).toBe(bytesToHex(wire));
-        // Guard the specific regression: the payload stays sNaN (…80 7f), not
-        // the quieted …c0 7f.
-        expect(bytesToHex(wire).endsWith("0100807f")).toBe(true);
-      });
-
-      it("preserves quiet, negative-quiet and normal scalars", () => {
-        for (const bits of [FP32_QNAN, FP32_NEG_QNAN, FP32_NORMAL]) {
-          const os = growingOStream();
-          os.writeFixlen(3, bits, FixlenSubtype.Fp32);
-          const wire = os.bytes();
-          expect(bytesToHex(roundtrip(wire, drive))).toBe(bytesToHex(wire));
+      it("re-encodes a scalar NaN of any kind as the canonical one", () => {
+        for (const bits of NANS) {
+          expect(bytesToHex(roundtrip(scalarWire(7, bits), drive))).toBe(
+            bytesToHex(scalarWire(7, CANONICAL)),
+          );
         }
       });
 
-      it("preserves a signaling NaN element inside an fp32 array", () => {
-        // Two elements: a signaling NaN followed by a normal value.
-        const payload = new Uint8Array(8);
-        payload.set(FP32_SNAN, 0);
-        payload.set(FP32_NORMAL, 4);
-        const os = growingOStream();
-        os.writeFp32ArrayRaw(5, payload);
-        const wire = os.bytes();
-
+      it("preserves a normal scalar", () => {
+        const wire = scalarWire(3, NORMAL);
         expect(bytesToHex(roundtrip(wire, drive))).toBe(bytesToHex(wire));
       });
 
-      it("control: an fp64 signaling NaN round-trips (no widening hazard)", () => {
-        const os = growingOStream();
-        os.writeFixlen(2, FP64_SNAN, FixlenSubtype.Fp64);
-        const wire = os.bytes();
-        expect(bytesToHex(roundtrip(wire, drive))).toBe(bytesToHex(wire));
+      it("re-encodes a signaling NaN element, and only that one, as the canonical one", () => {
+        expect(bytesToHex(roundtrip(arrayWire(5, [SNAN, NORMAL]), drive))).toBe(
+          bytesToHex(arrayWire(5, [CANONICAL, NORMAL])),
+        );
+      });
+
+      it("re-encodes an fp64 signaling NaN as the canonical one", () => {
+        expect(bytesToHex(roundtrip(scalarWire(2, SNAN64), drive))).toBe(
+          bytesToHex(scalarWire(2, CANONICAL64)),
+        );
       });
     });
   }
 });
 
-// The bits channel, exercised the way generated bit-exact decode uses it: read
-// `bits`, re-encode with writeFp32Bits, compare the wire. This is §6.5's
-// "raw-wire-bytes path" for a double-only target — there is no second decode
-// surface to test it on (§5.3.1), so the drivers above are the whole matrix.
-describe("fp32 bits re-encode byte-for-byte (§4.6/§6.5; #66)", () => {
+describe("the fp32 bits channel delivers what was received (#66)", () => {
   /** Decode one fp32 field and return its `bits`. */
   function bitsOf(wire: Uint8Array, drive: (b: Uint8Array, v: Visitor) => void): number {
     let bits = 0;
@@ -113,127 +93,88 @@ describe("fp32 bits re-encode byte-for-byte (§4.6/§6.5; #66)", () => {
   }
 
   for (const [name, drive] of DRIVERS) {
-    it(`preserves a scalar signaling NaN (${name})`, () => {
-      const os = growingOStream();
-      os.writeFixlen(7, FP32_SNAN, FixlenSubtype.Fp32);
-      const wire = os.bytes().slice();
-
-      const bits = bitsOf(wire, drive);
-      expect(bits).toBe(0x7f800001); // …80 7f, not …c0 7f
-
-      const out = growingOStream();
-      out.writeFp32Bits(7, bits);
-      expect(bytesToHex(out.bytes())).toBe(bytesToHex(wire));
-    });
-
-    it(`preserves quiet, negative-quiet and normal scalars (${name})`, () => {
-      for (const payload of [FP32_QNAN, FP32_NEG_QNAN, FP32_NORMAL]) {
-        const os = growingOStream();
-        os.writeFixlen(3, payload, FixlenSubtype.Fp32);
-        const wire = os.bytes().slice();
+    it(`a scalar, every NaN included (${name})`, () => {
+      for (const bits of [...NANS, NORMAL]) {
+        expect(bitsOf(scalarWire(7, bits), drive)).toBe(bits);
 
         const out = growingOStream();
-        out.writeFp32Bits(3, bitsOf(wire, drive));
-        expect(bytesToHex(out.bytes())).toBe(bytesToHex(wire));
+        out.writeFp32Bits(7, bits);
+        expect(bytesToHex(out.bytes())).toBe(
+          bytesToHex(scalarWire(7, bits === NORMAL ? NORMAL : CANONICAL)),
+        );
       }
     });
 
-    it(`preserves a signaling NaN array element (${name})`, () => {
-      const payload = new Uint8Array(8);
-      payload.set(FP32_SNAN, 0);
-      payload.set(FP32_NORMAL, 4);
-      const os = growingOStream();
-      os.writeFp32ArrayRaw(5, payload);
-      const wire = os.bytes().slice();
-
+    it(`an array element, every NaN included (${name})`, () => {
       let seen = new Uint32Array(0);
-      drive(wire, {
+      drive(arrayWire(5, [...NANS, NORMAL]), {
         arrayBulk: (_id, _kind, count) => {
           seen = new Uint32Array(count);
           return { bits: seen };
         },
       });
+      expect([...seen]).toStrictEqual([...NANS, NORMAL]);
 
-      const raw = new Uint8Array(seen.length * 4);
-      const dv = new DataView(raw.buffer);
-      seen.forEach((b, k) => dv.setUint32(k * 4, b >>> 0, true));
       const out = growingOStream();
-      out.writeFp32ArrayRaw(5, raw);
-      expect(bytesToHex(out.bytes())).toBe(bytesToHex(wire));
+      out.writeFp32ArrayRaw(5, Uint8Array.from(payloadOf(...seen)));
+      expect(bytesToHex(out.bytes())).toBe(
+        bytesToHex(arrayWire(5, [CANONICAL, CANONICAL, CANONICAL, NORMAL])),
+      );
     });
   }
 
-  it("the value alone still quiets the sNaN — why the bits channel exists", () => {
-    const os = growingOStream();
-    os.writeFixlen(7, FP32_SNAN, FixlenSubtype.Fp32);
-    let value = 0;
-    decode(os.bytes(), { fp32: (_id, v) => void (value = v) });
-    const dv = new DataView(new ArrayBuffer(4));
-    dv.setFloat32(0, value, true);
-    expect(dv.getUint32(0, true)).toBe(0x7fc00001);
-  });
-});
-
-describe("Visitor.fp32 bits vs. the quieted double (#66)", () => {
-  it("delivers the exact wire bits while `value` alone loses the sNaN", () => {
-    const os = growingOStream();
-    os.writeFixlen(1, FP32_SNAN, FixlenSubtype.Fp32);
-
+  it("the value beside the bits is a NaN too", () => {
     let seenValue = 0;
     let seenBits = 0;
-    decode(os.bytes(), {
+    decode(scalarWire(1, SNAN), {
       fp32(_id, value, bits) {
         seenValue = value;
         seenBits = bits;
       },
     });
-
-    // `bits` is the exact payload — the bit-exact oracle, and always present: a
-    // number needs no opt-in flag and no view (§6.5, §6.7).
-    expect(seenBits >>> 0).toBe(0x7f800001);
-
-    // The double `value`, re-narrowed on its own, is already quieted — which is
-    // exactly why the bits channel exists.
-    const dv = new DataView(new ArrayBuffer(4));
-    dv.setFloat32(0, seenValue, true);
-    expect(dv.getUint32(0, true)).toBe(0x7fc00001);
+    // `bits` is always present: a number needs no opt-in flag and no view (§6.7).
+    expect(seenBits >>> 0).toBe(SNAN);
+    // Which NaN the value is belongs to the engine: a double cannot be relied on to
+    // hold the received bits, which is why the bits come beside it.
+    expect(seenValue).toBeNaN();
   });
 });
 
 describe("the fp32 bits survive encoder use during the callback", () => {
-  // The hazard a shared scratch buffer used to carry: the whole point of the
-  // channel is to re-encode *inside* the callback, so a consumer that writes an
-  // unrelated fp32 first must still emit its own payload intact. A number cannot
-  // be clobbered by anything — which is the argument for passing one (§6.6/§6.7) —
-  // and this pins that end-to-end.
+  // The hazard a shared scratch buffer used to carry: a consumer that writes an
+  // unrelated fp32 inside the callback, before it uses the bits it was handed, must
+  // still have them intact. A number cannot be clobbered by anything — which is the
+  // argument for passing one (§6.6/§6.7) — and this pins that end-to-end.
   for (const [name, drive] of DRIVERS) {
-    it(`keeps the sNaN payload intact across an interleaved writeFp32 (${name})`, () => {
-      const os = growingOStream();
-      os.writeFixlen(1, FP32_SNAN, FixlenSubtype.Fp32);
-      const wire = os.bytes();
+    it(`keeps the bits intact across an interleaved writeFp32 (${name})`, () => {
+      for (const received of [SNAN, NORMAL]) {
+        const out = growingOStream();
+        let seen = 0;
+        drive(scalarWire(1, received), {
+          fp32(id, _value, bits) {
+            // Pack an unrelated float first — this is what would clobber a shared
+            // scratch — then re-emit the bits we were handed.
+            out.writeFp32(9, 1.5);
+            out.writeFp32Bits(id, bits);
+            seen = bits >>> 0;
+          },
+        });
 
-      const out = growingOStream();
-      let seen = 0;
-      drive(wire, {
-        fp32(id, _value, bits) {
-          // Pack an unrelated float first — this is what would clobber a shared
-          // scratch — then re-emit the bits we were handed.
-          out.writeFp32(99, 1.5);
-          out.writeFp32Bits(id, bits);
-          seen = bits >>> 0;
-        },
-      });
-
-      expect(seen).toBe(0x7f800001);
-      expect(bytesToHex(out.bytes()).endsWith("0100807f")).toBe(true);
+        expect(seen).toBe(received);
+        expect(bytesToHex(out.bytes())).toBe(
+          bytesToHex(scalarWire(9, 0x3fc00000)) +
+            bytesToHex(scalarWire(1, received === SNAN ? CANONICAL : received)),
+        );
+      }
     });
   }
 });
 
-describe("fp32RawBytes — the generated layer's raw companion (§6.5)", () => {
-  // The other half of the same story. A generated message stores an `fp32` in a
-  // JS `number`, which cannot hold a signaling NaN's payload, so it keeps the
-  // four raw wire bytes beside the value and re-emits those. What the visitor
+describe("fp32RawBytes — the generated layer's raw companion", () => {
+  // A generated message stores an `fp32` in a JS `number`, which cannot hold a
+  // signaling NaN's payload, so it may keep the four received wire bytes beside the
+  // value. The function returns them unchanged; writing them is what makes a NaN
+  // canonical. What the visitor
   // hands over is the 32-bit WORD — a number costs nothing to pass, where the
   // byte view it replaced was an allocation per value and a borrowed slice §6.7
   // forbids — so turning that word back into bytes is this function.

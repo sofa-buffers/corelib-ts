@@ -22,6 +22,7 @@ import {
   type ArrayTarget,
   type Visitor,
 } from "../src/index.js";
+import { arrayWire } from "./helpers/float-wire.js";
 
 const U16 = { minLo: 0, minHi: 0, maxLo: 0xffff, maxHi: 0 };
 const U64 = { minLo: 0, minHi: 0, maxLo: 0xffffffff, maxHi: 0xffffffff };
@@ -548,21 +549,16 @@ describe("bulk hand-off: a target this decoder cannot fill is a caller mistake",
 
   it("takes fp32 wire words, bit-exactly", () => {
     // The channel a value destination cannot be: a *signaling* NaN read through a
-    // double comes back quiet, so §6.5's bit-exact round-trip needs the words.
-    const raw = new Uint8Array(8);
-    const dv = new DataView(raw.buffer);
-    dv.setUint32(0, 0x7fa00001, true); // fp32 sNaN
-    dv.setUint32(4, 0x3fc00000, true); // 1.5
-    const os = growingOStream();
-    os.writeFp32ArrayRaw(1, raw);
+    // double comes back quiet, so seeing the received bits needs the words.
+    const received = arrayWire(1, [0x7fa00001, 0x3fc00000]); // fp32 sNaN, 1.5
     const bits = new Uint32Array(2);
-    decode(os.bytes().slice(), { arrayBulk: () => ({ bits }) });
+    decode(received, { arrayBulk: () => ({ bits }) });
     expect([...bits]).toEqual([0x7fa00001, 0x3fc00000]);
 
     // The value destination keeps it too: a NaN element is stored by its word
     // (through a view built for that element only), never through a double.
     const f32 = new Float32Array(2);
-    decode(os.bytes().slice(), { arrayBulk: () => ({ f32 }) });
+    decode(received, { arrayBulk: () => ({ f32 }) });
     // Read through a `Uint32Array`, not a little-endian `DataView`: the array's
     // own buffer is in HOST order, so forcing LE reads it byte-swapped on a
     // big-endian machine and the assertion would fail there for a reason that has

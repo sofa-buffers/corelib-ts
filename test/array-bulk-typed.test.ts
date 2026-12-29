@@ -34,6 +34,7 @@ import {
   type Kernel,
   type Visitor,
 } from "../src/index.js";
+import { arrayWire } from "./helpers/float-wire.js";
 
 const U8 = { minLo: 0, minHi: 0, maxLo: 0xff, maxHi: 0 };
 const U16 = { minLo: 0, minHi: 0, maxLo: 0xffff, maxHi: 0 };
@@ -446,21 +447,20 @@ describe("bool destination: §4.4 normalizes rather than masks", () => {
   });
 });
 
-describe("an fp32 array written from a Float32Array is bit-exact", () => {
-  // §4.6/§6.5: a JS number is a double, and widening an fp32 SIGNALING NaN into
-  // one quiets it. A `Float32Array` already holds the wire words, so the encoder
-  // copies them instead of reading the values — which is what lets a caller drop
-  // the raw-bytes companion it would otherwise have to carry beside the numbers.
+describe("an fp32 array written from a Float32Array is bit-exact but for its NaNs", () => {
+  // §4.6: every NaN is written as the canonical one, whatever its bits in the source,
+  // and every other element keeps its own.
   const words = [0x7f800001, 0x3f800000, 0xffa00001, 0x7fc00001, 0x00000000];
+  const written = [0x7fc00000, 0x3f800000, 0x7fc00000, 0x7fc00000, 0x00000000];
 
-  it("preserves every bit pattern, signaling NaNs included", () => {
+  it("writes the canonical NaN and preserves every other bit pattern", () => {
     const f = new Float32Array(words.length);
     new Uint32Array(f.buffer).set(words);
     const bytes = wire((os) => os.writeFp32Array(1, f));
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     // 1 header byte + 1 count byte + 1 fixlen word, then the payload.
     const off = bytes.length - words.length * 4;
-    expect(words.map((_, i) => dv.getUint32(off + i * 4, true))).toEqual(words);
+    expect(words.map((_, i) => dv.getUint32(off + i * 4, true))).toEqual(written);
   });
 
   it("emits the same bytes as a number[] for ordinary values", () => {
@@ -470,28 +470,21 @@ describe("an fp32 array written from a Float32Array is bit-exact", () => {
     expect([...typed]).toEqual([...plain]);
   });
 
-  it("round-trips bit-exactly through `bits` over a Float32Array's own buffer", () => {
-    // The decode side has the same asymmetry, and it decides which destination a
-    // Float32Array member must take. `f32` writes VALUES: an fp32 signaling NaN
-    // is widened to a double to be stored, which quiets it, and narrowing it back
-    // into the array cannot recover the payload. `bits` writes the wire WORDS, and
-    // a `Uint32Array` over the float array's own buffer is both — the words land
-    // exactly and reading the array gives the values.
-    const f = new Float32Array(words.length);
-    new Uint32Array(f.buffer).set(words);
-    const bytes = wire((os) => os.writeFp32Array(1, f));
+  it("decodes bit-exactly through `bits` over a Float32Array's own buffer", () => {
+    // `bits` writes the wire WORDS, and a `Uint32Array` over the float array's own
+    // buffer is both — the words land exactly, a signaling NaN's included, and reading
+    // the array gives the values. Written again, the NaNs become canonical.
+    const bytes = arrayWire(1, words);
 
     const out = new Float32Array(words.length);
     const view = new Uint32Array(out.buffer);
     decode(bytes, { arrayBulk: () => ({ bits: view }) });
     expect([...view]).toEqual(words);
-    expect([...wire((os) => os.writeFp32Array(1, out))]).toEqual([...bytes]);
+    expect([...wire((os) => os.writeFp32Array(1, out))]).toEqual([...arrayWire(1, written)]);
   });
 
   it("...and through the value destination too: a NaN is stored by its word", () => {
-    const f = new Float32Array(1);
-    new Uint32Array(f.buffer)[0] = 0x7f800001; // signaling
-    const bytes = wire((os) => os.writeFp32Array(1, f));
+    const bytes = arrayWire(1, [0x7f800001]); // signaling
     const viaValues = new Float32Array(1);
     decode(bytes, { arrayBulk: () => ({ f32: viaValues }) });
     expect(new Uint32Array(viaValues.buffer)[0], "f32 keeps it").toBe(0x7f800001);

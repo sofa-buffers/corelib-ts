@@ -287,11 +287,10 @@ export interface IntegerArrayTarget {
  * there is nothing to compare and nothing for the caller to state.
  *
  * An `fp32` array chooses between the two: {@link f32} takes values, {@link bits}
- * takes the wire words. The choice is real, not stylistic — reading an `fp32`
- * through a double quiets a *signaling* NaN (`0x7fa00001` comes back
- * `0x7fe00001`), so a reader that must reproduce `fp32` payloads bit-for-bit
- * (§4.6/§6.5) takes {@link bits}. `fp64` needs no such choice: a `Float64Array`
- * carries all 64 bits, payload NaNs included.
+ * takes the wire words. Only a `NaN` tells them apart: reading an `fp32` through a
+ * double quiets a *signaling* NaN (`0x7fa00001` comes back `0x7fe00001`), so a
+ * reader that wants to see the received bits takes {@link bits}. Neither choice
+ * changes a re-encode: the encoder writes every `NaN` as the canonical one (§4.6).
  */
 export interface FloatArrayTarget {
   /**
@@ -307,8 +306,8 @@ export interface FloatArrayTarget {
   /**
    * Bit destination for an `ArrayKind.Fp32` array: each element as its 4 wire
    * bytes in one little-endian 32-bit word — the same number `OStream.writeFp32Bits`
-   * takes, so a payload read through this and written back reproduces the wire
-   * exactly, signaling NaNs included.
+   * takes. Written back, every payload reproduces the wire exactly except a `NaN`,
+   * which the encoder writes as the canonical one (§4.6).
    */
   bits?: Uint32Array;
   /** Destination for an `ArrayKind.Fp64` array. */
@@ -388,9 +387,8 @@ export interface Visitor {
    * `value` is a JS `number` — a 64-bit double — and widening a *signaling* NaN
    * into a double quiets it (sets the is-quiet bit), so `value` cannot represent
    * an fp32 sNaN faithfully. `bits` is the exact 4 wire bytes as one little-endian
-   * 32-bit word, which can: re-encode from it with
-   * {@link OStream.writeFp32Bits} and the payload round-trips bit-for-bit
-   * (§4.6/§6.5). It is the "32-bit bits accessor" §6.5 names, and it is always
+   * 32-bit word, for a consumer that wants to see them. Re-encoding does not need
+   * them: the encoder writes every `NaN` as the canonical one (§4.6). `bits` is always
    * present — a number costs nothing to pass and needs no opt-in flag, where the
    * byte view it replaces was an allocation per value and a borrowed slice §6.7
    * forbids.
