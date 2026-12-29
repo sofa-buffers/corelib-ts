@@ -664,10 +664,13 @@ Who owns the bytes:
   |---|---|---|
   | `DataView` over the **output buffer** | `Kernel`, bulk `fp32` / `fp64` arrays | one per bulk call, and only from 64 `fp32` / 16 `fp64` elements up |
   | `Uint8Array` over a **float source** | `Kernel`, `writeFp32Array` from a `Float32Array` / `writeFp64Array` from a `Float64Array` | one per bulk call instead of the `DataView`, and only from 17 `fp32` / 16 `fp64` elements up: the elements are copied as a block |
-  | `DataView` over the **fed chunk** | `IStream`, bulk float array reads | one per chunk, on the first run in it that clears the same thresholds |
+  | `DataView` over the **output buffer** | `OStream`, float arrays of fewer than 40 elements | one per installed buffer, and only once 128 `fp32` or 64 `fp64` elements went out in such arrays |
+  | `DataView` over the **output buffer** | writing the canonical `NaN` into a float array that was copied as a block | one per call, and only when the first and the last `NaN` are at least 256 bytes apart (on a big-endian host: when an `fp32` array of at least 256 bytes holds one) |
+  | two `Uint8Array`, over the **fed chunk** and over the **destination** | `IStream`, bulk float array reads | one pair per run of at least 30 `fp32` / 14 `fp64` elements inside one chunk: the elements are copied as a block |
   | `subarray` of the caller's payload | `OStream.writeRaw`, as `set`'s source | one per copied piece, only when the payload does not fit the buffer |
   | `Uint32Array` over a **64-bit destination** | `IStream`, an array handed a `BigUint64Array` / `BigInt64Array` | one per array |
   | `Uint32Array` over a **64-bit source** | `Kernel`, `writeUnsignedArray` / `writeSignedArray` from one | one per bulk call |
+  | `Float32Array` over a **raw `fp32` payload** | `OStream`, `writeFp32ArrayRaw` | one per call, from 17 elements up, when the payload is 4-byte aligned; when it holds a `NaN`, the copy then takes the handles of a float source |
   | `Uint32Array` over an **`fp32` source** | `OStream`, `writeFp32Array` from a `Float32Array` that does not fit the buffer | one per call, however many flushes it spans |
 
   Each addresses storage **you** supplied, each is sized by that storage and never by
@@ -683,8 +686,9 @@ Who owns the bytes:
   array is read as words through that view at any length. `heap-free-codec.test.ts`
   asserts every count in this table exactly, including the short runs that allocate
   nothing and the element one under the threshold. The thresholds and what they were
-  derived from are on `FP32_HANDLE_MIN`, `FP32_COPY_MIN` and `FP64_HANDLE_MIN` in the API
-  documentation.
+  derived from are on `FP32_HANDLE_MIN`, `FP32_COPY_MIN`, `FP64_HANDLE_MIN`,
+  `FLOAT_VIEW_MAX`, `FLOAT_VIEW_COST`, `FP32_READ_COPY_MIN` and `FP64_READ_COPY_MIN` in
+  `src/constants.ts`.
 - **The bulk array hand-off borrows your destination until `arrayEnd`.**
   `Visitor.arrayBulk` hands the decoder the array, `Long[]` or typed array it should
   fill for one array field; the decoder writes into it ascending from index 0 and

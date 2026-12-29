@@ -25,7 +25,15 @@
 import { describe, expect, it } from "vitest";
 import v8 from "node:v8";
 import vm from "node:vm";
-import { FP32_COPY_MIN, FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../src/constants.js";
+import {
+  FLOAT_VIEW_COST,
+  FLOAT_VIEW_MAX,
+  FP32_COPY_MIN,
+  FP32_HANDLE_MIN,
+  FP32_READ_COPY_MIN,
+  FP64_HANDLE_MIN,
+  FP64_READ_COPY_MIN,
+} from "../src/constants.js";
 import {
   ArrayKind,
   DecodeStatus,
@@ -46,8 +54,7 @@ const U_ARRAY = [1, 2, 3, 1_000_000];
 const S_ARRAY = [-1, -2, -3];
 const F32_ARRAY = [1, 2, 3];
 const F64_ARRAY = [1, 2];
-// Long enough that a handle over the buffer pays for itself — the *only* shape that
-// builds one on either side (FP32_HANDLE_MIN / FP64_HANDLE_MIN).
+// Long enough that a handle over the buffer pays for itself on both sides.
 const F32_BULK = Array.from({ length: FP32_HANDLE_MIN }, (_, i) => i + 0.5);
 const F64_BULK = Array.from({ length: FP64_HANDLE_MIN }, (_, i) => i + 0.25);
 /** A 64-bit array whose elements do not fit a `number`, so nothing can cheat. */
@@ -78,6 +85,11 @@ const WIRE = (() => {
   message(os);
   return os.bytes().slice();
 })();
+
+const BIG_ENDIAN = new Uint8Array(Uint16Array.of(1).buffer)[0] === 0;
+
+/** The handles of `n` block copies on the read side; a big-endian host makes none. */
+const READ_COPIES = (n: number): Tally => (BIG_ENDIAN ? {} : { Uint8Array: 2 * n });
 
 /** A visitor that allocates nothing itself, so only the codec is on trial. */
 function foldingVisitor(): Visitor & { acc: number } {
@@ -116,7 +128,7 @@ function foldingVisitor(): Visitor & { acc: number } {
 /** What a run allocated, by kind. An absent kind never happened. */
 type Tally = Partial<
   Record<
-    "DataView" | "subarray" | "slice" | "Uint8Array" | "Uint32Array" | "Array" | "text",
+    "DataView" | "subarray" | "slice" | "Uint8Array" | "Uint32Array" | "Float32Array" | "Array" | "text",
     number
   >
 >;
@@ -141,6 +153,7 @@ function allocationsDuring(body: () => void): Tally {
   // Watched because the 64-bit and `fp32`-word paths build one over storage the
   // CALLER supplied — §6.6.2's language-forced handle, and so itemised like the rest.
   const savedU32 = globalThis.Uint32Array;
+  const savedF32 = globalThis.Float32Array;
   const subarray = Uint8Array.prototype.subarray;
   const slice = Uint8Array.prototype.slice;
   const decodeText = TextDecoder.prototype.decode;
@@ -167,6 +180,7 @@ function allocationsDuring(body: () => void): Tally {
   (globalThis as { Array: unknown }).Array = ctor(savedArray, "Array");
   (globalThis as { DataView: unknown }).DataView = ctor(savedDataView, "DataView");
   (globalThis as { Uint32Array: unknown }).Uint32Array = ctor(savedU32, "Uint32Array");
+  (globalThis as { Float32Array: unknown }).Float32Array = ctor(savedF32, "Float32Array");
   try {
     body();
   } finally {
@@ -178,6 +192,7 @@ function allocationsDuring(body: () => void): Tally {
     (globalThis as { Array: unknown }).Array = savedArray;
     (globalThis as { DataView: unknown }).DataView = savedDataView;
     (globalThis as { Uint32Array: unknown }).Uint32Array = savedU32;
+    (globalThis as { Float32Array: unknown }).Float32Array = savedF32;
   }
   return tally;
 }
@@ -197,16 +212,21 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
   //      typed array of the same width is copied as a block instead, through one
   //      `Uint8Array` over it, from {@link FP32_COPY_MIN} / {@link FP64_HANDLE_MIN}
   //      elements up.
-  //   2. a `DataView` over the **fed chunk** — the mirror of 1 on the read side. One
-  //      per chunk, built on the first float **array** run long enough to pay for it.
+  //      `OStream` itself holds one more for short float arrays, one per installed
+  //      buffer, built once enough elements went out to pay for it
+  //      ({@link FLOAT_VIEW_COST}).
+  //   2. a `Uint8Array` over the **fed chunk** and one over the **destination**, the
+  //      two ends of the block copy on the read side. One pair per run of at least
+  //      {@link FP32_READ_COPY_MIN} / {@link FP64_READ_COPY_MIN} elements in one chunk.
   //   3. a `subarray` of the caller's payload, as the source of `TypedArray.set` —
   //      the only `memcpy` this language exposes takes a typed array. One per copied
   //      piece, and only when the payload does not fit the buffer.
   //   4. a `Uint32Array` word view over a caller's **typed array**, where a word has
   //      to cross as bits rather than as a number (a 64-bit element, a streamed fp32
-  //      source, an fp32 NaN read into an `f32` destination). One per call on the write
-  //      side and one per array on the read side — an
-  //      `f32` destination builds it on its first NaN, and never without one.
+  //      source, an fp32 NaN read into an `f32` destination element by element). One per
+  //      call on the write side and one per array on the read side — an `f32`
+  //      destination builds it on its first such NaN, and never without one. A raw fp32
+  //      payload is searched for a NaN through one `Float32Array` over it.
   //
   // Everything else on both sides counts **zero**, which is what the absence of any
   // other key in these tallies says. Note what handles 1 and 2 are *not*: a scalar
@@ -253,6 +273,47 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     ).toStrictEqual({});
     expect(allocationsDuring(() => os.writeFp32Array(3, F32_BULK))).toStrictEqual({
       DataView: 1,
+    });
+  });
+
+  it("short float arrays share one handle, built when it has paid for itself", () => {
+    const os = new OStream(new Uint8Array(1 << 12));
+    const short = new Float32Array(FP32_COPY_MIN - 1);
+    const short64 = new Float64Array(FP64_HANDLE_MIN - 1);
+    const before = Math.ceil(FLOAT_VIEW_COST / short.length) - 1;
+    const many = (): void => {
+      for (let i = 0; i < 100; i++) {
+        os.reset();
+        os.writeFp32Array(1, short);
+        os.writeFp64Array(2, short64);
+        os.writeFp32Array(3, new Array<number>(FLOAT_VIEW_MAX - 1).fill(1));
+      }
+    };
+    expect(
+      allocationsDuring(() => {
+        for (let i = 0; i < before; i++) os.writeFp32Array(1, short);
+      }),
+    ).toStrictEqual({});
+    expect(allocationsDuring(() => os.writeFp32Array(1, short))).toStrictEqual({ DataView: 1 });
+    expect(allocationsDuring(many).DataView).toBeUndefined();
+    // Another buffer starts over.
+    os.setBuffer(new Uint8Array(1 << 12));
+    expect(allocationsDuring(() => os.writeFp32Array(1, short))).toStrictEqual({});
+    expect(allocationsDuring(many).DataView).toBe(1);
+  });
+
+  it("a raw fp32 payload: one view to search it, one more to copy a NaN out", () => {
+    const os = new OStream(new Uint8Array(1 << 12));
+    const words = new Uint32Array(FP32_COPY_MIN);
+    const payload = new Uint8Array(words.buffer);
+    const search = BIG_ENDIAN ? {} : { Float32Array: 1 };
+    expect(allocationsDuring(() => os.writeFp32ArrayRaw(1, payload))).toStrictEqual(search);
+    words[3] = 0x7f800001;
+    expect(allocationsDuring(() => os.writeFp32ArrayRaw(1, payload))).toStrictEqual(
+      BIG_ENDIAN ? {} : { Float32Array: 1, Uint8Array: 1 },
+    );
+    expect(allocationsDuring(() => os.writeFp32ArrayRaw(1, payload.subarray(4)))).toStrictEqual({
+      subarray: 1,
     });
   });
 
@@ -309,12 +370,12 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     );
   });
 
-  it("an encode of a long typed float array: at most one handle, NaN or not", () => {
+  it("an encode of a long typed float array: one handle, and one more for scattered NaNs", () => {
     // The block copy needs a `Uint8Array` over the source (`TypedArray.set` takes a
     // typed array). In a run that holds a NaN, that element alone is then overwritten
     // in the output, which takes no further handle. A big-endian host cannot copy the
-    // block: an fp32 run then goes element by element without any handle, and an fp64
-    // run through one `DataView`.
+    // block: an fp32 run then goes element by element, with a `DataView` only to put a
+    // NaN right, and an fp64 run goes through one `DataView` with or without a NaN.
     const bigEndian = new Uint8Array(Uint16Array.of(1).buffer)[0] === 0;
     const handle32 = bigEndian ? {} : { Uint8Array: 1 };
     const handle64 = bigEndian ? { DataView: 1 } : { Uint8Array: 1 };
@@ -325,8 +386,21 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     expect(allocationsDuring(() => void os.writeFp64Array(2, f64))).toStrictEqual(handle64);
     f32[7] = NaN;
     f64[7] = NaN;
-    expect(allocationsDuring(() => void os.writeFp32Array(3, f32))).toStrictEqual(handle32);
+    expect(allocationsDuring(() => void os.writeFp32Array(3, f32))).toStrictEqual(
+      bigEndian ? { DataView: 1 } : handle32,
+    );
     expect(allocationsDuring(() => void os.writeFp64Array(4, f64))).toStrictEqual(handle64);
+
+    // NaNs far apart: the pass over the stretch between them takes one `DataView`.
+    f32[f32.length - 1] = NaN;
+    f64[f64.length - 1] = NaN;
+    const patch = { DataView: 1 };
+    expect(allocationsDuring(() => void os.writeFp32Array(3, f32))).toStrictEqual(
+      bigEndian ? patch : { ...handle32, ...patch },
+    );
+    expect(allocationsDuring(() => void os.writeFp64Array(4, f64))).toStrictEqual(
+      bigEndian ? patch : { ...handle64, ...patch },
+    );
 
     // One element under each threshold, and at it.
     const at32 = new Float32Array(FP32_COPY_MIN);
@@ -379,10 +453,9 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     expect(v.acc).not.toBe(0);
   });
 
-  it("a one-shot decode of a bulk float array: one handle for the whole chunk", () => {
-    // Handle 2, pinned. Both arrays clear their threshold, but the view is cached
-    // per chunk, so the second run reuses the first one's — one handle for the
-    // message, not one per array and certainly not one per element.
+  it("a one-shot decode of a bulk float array: one pair of handles per run", () => {
+    // Handle 2, pinned. Both arrays clear their threshold: two handles for each,
+    // however many elements it has.
     const bulk = (() => {
       const os = growingOStream();
       os.writeFp32Array(1, F32_BULK);
@@ -391,7 +464,7 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     })();
     const v = foldingVisitor();
     const is = new IStream(v);
-    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual({ DataView: 1 });
+    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual(READ_COPIES(2));
     expect(v.acc).not.toBe(0);
   });
 
@@ -425,19 +498,18 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
   it("a decode of fp32 NaNs into an f32 destination: one word view per array, not per NaN", () => {
     // A NaN is stored by its wire word (§4.6), through a view over the visitor's
     // Float32Array — built on the array's first NaN and reused for the rest, so the
-    // count is the same for one NaN and for an array of nothing else. Both routes
-    // are covered: the short byte-load run and the long run over the chunk handle.
+    // count is the same for one NaN and for an array of nothing else. A long run is
+    // copied as bytes, which keeps every NaN as it is and needs no word view.
     // Signaling, so a value would lose it; built by hand, since the encoder writes none.
     const nans = (n: number): Uint8Array => arrayWire(1, new Array<number>(n).fill(0x7f800001));
-    const short = nans(FP32_HANDLE_MIN - 1);
+    const short = nans(FP32_READ_COPY_MIN - 1);
     const long = nans(4 * FP32_HANDLE_MIN);
     const shortStream = new IStream(foldingVisitor());
     const longStream = new IStream(foldingVisitor());
     expect(allocationsDuring(() => void shortStream.feed(short))).toStrictEqual({ Uint32Array: 1 });
-    expect(allocationsDuring(() => void longStream.feed(long))).toStrictEqual({
-      DataView: 1,
-      Uint32Array: 1,
-    });
+    expect(allocationsDuring(() => void longStream.feed(long))).toStrictEqual(
+      BIG_ENDIAN ? { Uint32Array: 1 } : READ_COPIES(1),
+    );
   });
 
   it("the NaN word view lives per array: a stream of chunks builds it once", () => {
@@ -462,11 +534,10 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     expect(words.every((w) => w === 0x7fa00001)).toBe(true); // bit-exact, every element
   });
 
-  it("a bulk hand-off into typed destinations allocates nothing beyond the one handle", () => {
+  it("a bulk hand-off into typed destinations allocates nothing beyond the copy's handles", () => {
     // The hand-off writes into storage the *visitor* supplied, so it adds no
     // allocation of its own: an integer array into `lo`/`hi` builds nothing at all,
-    // and a float array into a `Float64Array` builds the one chunk handle its
-    // per-element twin builds — §6.6.2's itemisation is unchanged by it existing.
+    // and a float array into a `Float64Array` builds the two of the block copy.
     const bulk = (() => {
       const os = growingOStream();
       os.writeUnsignedArray(1, U_ARRAY);
@@ -482,15 +553,14 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
           ? { lo, hi, minLo: 0, minHi: 0, maxLo: 0xffffffff, maxHi: 0xffffffff }
           : { f64 },
     });
-    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual({ DataView: 1 });
+    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual(READ_COPIES(1));
     expect([...lo]).toEqual(U_ARRAY);
     expect([...f64]).toEqual(F64_BULK);
   });
 
   it("a bulk float run under the threshold builds no handle either", () => {
-    // One element under FP64_HANDLE_MIN: the hand-off takes the byte-load route for
-    // exactly the same reason the per-element drain does.
-    const short = F64_BULK.slice(0, FP64_HANDLE_MIN - 1);
+    // One element under FP64_READ_COPY_MIN: the hand-off takes the byte-load route.
+    const short = F64_BULK.slice(0, FP64_READ_COPY_MIN - 1);
     const bulk = (() => {
       const os = growingOStream();
       os.writeFp64Array(1, short);
@@ -578,20 +648,17 @@ describe("read: the itemised handles, and nothing else (§6.6.2 / §6.6.4)", () 
     expect(allocationsDuring(() => void is.feed(noFloats))).toStrictEqual({});
   });
 
-  it("reuses the chunk handle across feeds of the same buffer", () => {
-    // "Whether it allocates one per call or keeps one and reuses it is an
-    // optimization" (§6.6.2) — this port keeps one, so re-feeding the same buffer
-    // costs nothing after the first bulk float run.
+  it("keeps no handle from one feed to the next", () => {
+    // The copy's handles live for the copy alone, so a second feed takes its own pair
+    // and the decoder holds nothing of either chunk in between (§6.0.2).
     const bulk = (() => {
       const os = growingOStream();
       os.writeFp64Array(1, F64_BULK);
       return os.bytes().slice();
     })();
     const is = new IStream(foldingVisitor());
-    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual({ DataView: 1 });
-    const again = new IStream(foldingVisitor());
-    again.feed(bulk);
-    expect(allocationsDuring(() => void again.feed(bulk))).toStrictEqual({});
+    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual(READ_COPIES(1));
+    expect(allocationsDuring(() => void is.feed(bulk))).toStrictEqual(READ_COPIES(1));
   });
 });
 

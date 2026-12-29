@@ -12,8 +12,8 @@ import { FP32_COPY_MIN, FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../constants.js
 import { HI, LO, S_U32, splitI64, splitU64 } from "../varint/bits64.js";
 import { encodeVarintLoHi, encodeVarintNum } from "../varint/leb128.js";
 import {
-  packFp32Unchecked,
-  packFp64Unchecked,
+  copyFloats,
+  firstNaN,
   patchFp32NaNs,
   patchFp64NaNs,
   toBigInt,
@@ -25,44 +25,90 @@ import type { Kernel } from "./kernel.js";
 const SIGNED_FAST_MAX = 0x10_0000_0000_0000; // 2^52
 
 // Every `NaN` goes out in its canonical encoding (CORELIB_PLAN §4.6), and an array
-// almost never holds one, so the packers below test a whole run instead of each
-// element: they add the elements up, and a sum with a `NaN` in it is a `NaN`. Only
-// then does a second pass look for a `NaN` among the written elements and overwrite
-// it: the bytes of every other element are already right. A sum can also be a `NaN`
-// without one in the run (`+inf` and `-inf`, or fp64 values that overflow both ways);
-// the second pass then finds nothing to change.
+// almost never holds one, so the packers below test whole runs instead of each element:
+// they add the elements up, and a sum with a `NaN` in it is a `NaN`. Only then does a
+// second pass look for the `NaN`s and overwrite them: the bytes of every other element
+// are already right. That pass looks at the written bytes and not at the source again,
+// because the source may be a view of the memory the run was just written to.
 //
 // Callgrind, Node 24, Ir per element of a 1,000-element run: an fp64 `number[]` costs
 // 20.6 without any test, 21.2 with the sum, and 44.1 with a branch per element. A
-// typed array is summed first and then copied as a block, 9.9 (fp32) and 8.9 (fp64)
+// typed array is searched first and then copied as a block, 9.9 (fp32) and 8.9 (fp64)
 // against 23.9 and 23.6 for the element loop without a test; a branchless select per
-// element is 27.9. The second pass adds 15 to that.
+// element is 27.9.
+
+/** Elements a long `number[]` run writes between two `NaN` tests. */
+const NAN_BLOCK = 256;
+
+// One 8-byte scratch for the element loops, which hold these views in locals: the
+// bundler turns a module `const` into a `var`, which the JIT then loads and checks
+// again for every element.
+const ELEM = new ArrayBuffer(8);
+const ELEM_U32 = new Uint32Array(ELEM);
+const ELEM_F32 = new Float32Array(ELEM);
+const ELEM_VIEW = new DataView(ELEM);
+const ELEM_BYTES = new Uint8Array(ELEM);
 
 /**
- * True when `values` may hold a `NaN`; never false when it does. Eight elements per
- * step, because the loop overhead is most of the cost of a scan.
+ * `packFp32Array` for a short run through `view`, a `DataView` over the memory of `out`
+ * from `out[0]` on: one store per element instead of one per byte. Ascending, so a source
+ * in that same memory is read before it is written over: it cannot start in front of the
+ * run, because the array's own header would have destroyed it.
  */
-function mayHoldNaN(values: Float32Array | Float64Array): boolean {
+export function packFp32View(
+  view: DataView,
+  values: ArrayLike<number>,
+  out: Uint8Array,
+  pos: number,
+): number {
   const n = values.length;
-  const n8 = n & ~7;
-  let i = 0;
-  for (; i < n8; i += 8) {
-    const s =
-      values[i]! +
-      values[i + 1]! +
-      values[i + 2]! +
-      values[i + 3]! +
-      values[i + 4]! +
-      values[i + 5]! +
-      values[i + 6]! +
-      values[i + 7]!;
-    if (s !== s) return true;
+  let p = pos;
+  let sum = 0;
+  // One loop per container, as in the kernel below.
+  if (values instanceof Float32Array) {
+    for (let i = 0; i < n; i++) {
+      const v = values[i]!;
+      sum += v;
+      view.setFloat32(p, v, true);
+      p += 4;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const v = values[i]!;
+      sum += v;
+      view.setFloat32(p, v, true);
+      p += 4;
+    }
   }
-  for (; i < n; i++) {
-    const v = values[i]!;
-    if (v !== v) return true;
+  return sum === sum ? p : patchFp32NaNs(out, pos, p, view);
+}
+
+/** The fp64 twin of {@link packFp32View}. */
+export function packFp64View(
+  view: DataView,
+  values: ArrayLike<number>,
+  out: Uint8Array,
+  pos: number,
+): number {
+  const n = values.length;
+  let p = pos;
+  let sum = 0;
+  if (values instanceof Float64Array) {
+    for (let i = 0; i < n; i++) {
+      const v = values[i]!;
+      sum += v;
+      view.setFloat64(p, v, true);
+      p += 8;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const v = values[i]!;
+      sum += v;
+      view.setFloat64(p, v, true);
+      p += 8;
+    }
   }
-  return false;
+  return sum === sum ? p : patchFp64NaNs(out, pos, p, view);
 }
 
 /**
@@ -220,64 +266,96 @@ export const jsKernel: Kernel = {
   packFp32Array(values, out, pos) {
     const n = values.length;
     let p = pos;
-    let sum = 0;
-    // One loop per container: the element load in each then sees one array layout.
-    if (values instanceof Float32Array) {
-      if (n >= FP32_COPY_MIN && LO === 0) {
-        // The source already holds the wire bytes on a little-endian host. Scanned
-        // before the copy, so the verdict is on the values the caller passed.
-        const suspect = mayHoldNaN(values);
-        out.set(new Uint8Array(values.buffer, values.byteOffset, n * 4), pos);
-        return suspect ? patchFp32NaNs(out, pos, pos + n * 4) : pos + n * 4;
+    if (values instanceof Float32Array && n >= FP32_COPY_MIN && LO === 0) {
+      return copyFloats(values, firstNaN(values), out, pos);
+    }
+    if (n < FP32_HANDLE_MIN || values instanceof Float32Array) {
+      const f = ELEM_F32;
+      const w = ELEM_U32;
+      let sum = 0;
+      // One loop per container: the element load in each then sees one array layout. No
+      // handle over a short typed source: reading its `buffer` moves a small on-heap
+      // typed array's storage off the heap.
+      if (values instanceof Float32Array) {
+        for (let i = 0; i < n; i++) {
+          const v = values[i]!;
+          sum += v;
+          f[0] = v;
+          const bits = w[0]!;
+          out[p] = bits;
+          out[p + 1] = bits >>> 8;
+          out[p + 2] = bits >>> 16;
+          out[p + 3] = bits >>> 24;
+          p += 4;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          const v = values[i]!;
+          sum += v;
+          f[0] = v;
+          const bits = w[0]!;
+          out[p] = bits;
+          out[p + 1] = bits >>> 8;
+          out[p + 2] = bits >>> 16;
+          out[p + 3] = bits >>> 24;
+          p += 4;
+        }
       }
-      // Short, or a big-endian host: no handle. `values.buffer` stays untouched, because
-      // reading it moves a small on-heap typed array's storage off the heap.
-      for (let i = 0; i < n; i++) {
-        const v = values[i]!;
-        sum += v;
-        p = packFp32Unchecked(out, p, v);
-      }
-    } else if (n < FP32_HANDLE_MIN) {
-      for (let i = 0; i < n; i++) {
-        const v = values[i]!;
-        sum += v;
-        p = packFp32Unchecked(out, p, v);
-      }
-    } else {
-      const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
-      for (let i = 0; i < n; i++) {
+      return sum === sum ? p : patchFp32NaNs(out, pos, p);
+    }
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    for (let i = 0; i < n; ) {
+      const end = Math.min(n, i + NAN_BLOCK);
+      const from = p;
+      let sum = 0;
+      for (; i < end; i++) {
         const v = values[i]!;
         sum += v;
         dv.setFloat32(p, v, true);
         p += 4;
       }
+      if (sum !== sum) patchFp32NaNs(out, from, p, dv);
     }
-    return sum === sum ? p : patchFp32NaNs(out, pos, p);
+    return p;
   },
 
   packFp64Array(values, out, pos) {
     const n = values.length;
     let p = pos;
-    let sum = 0;
     if (n < FP64_HANDLE_MIN) {
+      const f = ELEM_VIEW;
+      const b = ELEM_BYTES;
+      let sum = 0;
       for (let i = 0; i < n; i++) {
         const v = values[i]!;
         sum += v;
-        p = packFp64Unchecked(out, p, v);
+        f.setFloat64(0, v, true);
+        out[p] = b[0]!;
+        out[p + 1] = b[1]!;
+        out[p + 2] = b[2]!;
+        out[p + 3] = b[3]!;
+        out[p + 4] = b[4]!;
+        out[p + 5] = b[5]!;
+        out[p + 6] = b[6]!;
+        out[p + 7] = b[7]!;
+        p += 8;
       }
-    } else if (LO === 0 && values instanceof Float64Array) {
-      const suspect = mayHoldNaN(values);
-      out.set(new Uint8Array(values.buffer, values.byteOffset, n * 8), pos);
-      return suspect ? patchFp64NaNs(out, pos, pos + n * 8) : pos + n * 8;
-    } else {
-      const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
-      for (let i = 0; i < n; i++) {
+      return sum === sum ? p : patchFp64NaNs(out, pos, p);
+    }
+    if (LO === 0 && values instanceof Float64Array) return copyFloats(values, firstNaN(values), out, pos);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    for (let i = 0; i < n; ) {
+      const end = Math.min(n, i + NAN_BLOCK);
+      const from = p;
+      let sum = 0;
+      for (; i < end; i++) {
         const v = values[i]!;
         sum += v;
         dv.setFloat64(p, v, true);
         p += 8;
       }
+      if (sum !== sum) patchFp64NaNs(out, from, p, dv);
     }
-    return sum === sum ? p : patchFp64NaNs(out, pos, p);
+    return p;
   },
 };

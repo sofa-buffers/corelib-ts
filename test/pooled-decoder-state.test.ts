@@ -21,7 +21,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { FP64_HANDLE_MIN } from "../src/constants.js";
+import { FP64_READ_COPY_MIN } from "../src/constants.js";
 import {
   ArrayKind,
   SofabError,
@@ -230,18 +230,18 @@ describe("a pooled decoder carries nothing from the decode before it", () => {
     // whole sweep blind to it, and §6.6 / §6.7 for what it costs. `tryDecode` has
     // the same pair of tests, on the same pooled machine.
     //
-    // The abort is a truncated bulk fp64 array, which installs all three things
-    // `release()` drops: the visitor, the hand-off destination, and — past
-    // FP64_HANDLE_MIN elements in the chunk — the `DataView` over the fed buffer.
+    // The abort is a truncated bulk fp64 array, which installs both things
+    // `release()` drops: the visitor and the hand-off destination. The run left in the
+    // chunk is long enough for the block copy, whose two handles must not stay either.
     let code = "none";
     expect(
       await survivors(() => {
         const os = growingOStream();
-        os.writeFp64Array(1, Array.from({ length: 4 * FP64_HANDLE_MIN }, (_, i) => i + 0.5));
+        os.writeFp64Array(1, Array.from({ length: 4 * FP64_READ_COPY_MIN }, (_, i) => i + 0.5));
         // A quarter of the elements short: the run left in the chunk still clears
-        // the handle threshold, and the array is open when the bytes end.
-        const chunk = os.bytes().slice().subarray(0, os.bytes().length - FP64_HANDLE_MIN * 8);
-        const dest = new Float64Array(4 * FP64_HANDLE_MIN);
+        // the copy threshold, and the array is open when the bytes end.
+        const chunk = os.bytes().slice().subarray(0, os.bytes().length - FP64_READ_COPY_MIN * 8);
+        const dest = new Float64Array(4 * FP64_READ_COPY_MIN);
         const visitor: Visitor = { arrayBulk: () => ({ f64: dest }) };
         code = codeOf(() => decode(chunk, visitor));
         return { visitor, chunk, dest };

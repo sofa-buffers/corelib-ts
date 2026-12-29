@@ -150,21 +150,14 @@ export const VARINT_MAX_BYTES = 10;
 export const MIN_OUTPUT_BUFFER = 1;
 
 /**
- * Elements a bulk `fp32` run needs before a `DataView` handle over the buffer pays
- * for itself (CORELIB_PLAN §6.6.2 allows the handle; arithmetic decides when to take
- * it).
+ * Elements an `fp32` array needs before the encoder takes one `DataView` over the
+ * output buffer for the whole run (CORELIB_PLAN §6.6.2 allows the handle; arithmetic
+ * decides when to take it).
  *
  * On Node 24, building the handle costs ~129 ns and it saves ~1.9 ns per `fp32`
- * (4.11 → 2.23 ns writing, 3.27 → 1.46 ns reading including the raw bits), so it
- * breaks even around 68 elements. Below the threshold the shared scratch word wins
- * and no handle is built at all — which is why a message with one float, or a
- * two-element array, allocates nothing.
- *
- * End to end on a 1000-element array (Callgrind, `bench/run_callgrind.sh`, Ir/op):
- * encoding costs 195.3 → 28.0 instructions per `fp32` and 182.2 → 25.8 per `fp64`;
- * decoding 220.1 → 132.6 and 269.8 → 129.7. No workload in the shared benchmark
- * suite has a float run long enough to reach the threshold, so every row of it is
- * unchanged either way.
+ * (4.11 → 2.23 ns), so it breaks even around 68 elements. Below the threshold the
+ * shared scratch word wins and no handle is built at all, which is why a message with
+ * one float, or a two-element array, allocates nothing.
  *
  * @internal
  */
@@ -183,13 +176,50 @@ export const FP32_HANDLE_MIN = 64;
 export const FP32_COPY_MIN = 17;
 
 /**
- * The `fp64` twin of {@link FP32_HANDLE_MIN}. A double saves far more per element —
- * ~7.3 ns writing (10.48 → 3.20) and ~8.0 ns reading (10.24 → 2.23) — so it breaks
- * even around 18.
+ * The `fp64` twin of {@link FP32_HANDLE_MIN} and of {@link FP32_COPY_MIN}. A double
+ * saves far more per element, ~7.3 ns (10.48 → 3.20), so the handle breaks even
+ * around 18.
  *
  * @internal
  */
 export const FP64_HANDLE_MIN = 16;
+
+/**
+ * Float arrays below this many elements are written through the encoder's own
+ * `DataView` over its output buffer, once that exists: 1.6 ns per element, against
+ * ~80 ns for a block copy, most of it for the copy's own handle (Node 24).
+ *
+ * @internal
+ */
+export const FLOAT_VIEW_MAX = 40;
+
+/**
+ * Elements an encoder writes into one buffer before it builds that `DataView`. The view
+ * costs ~129 ns and saves ~1 ns per `fp32` element and about twice that per `fp64`
+ * element, which therefore counts as two.
+ *
+ * @internal
+ */
+export const FLOAT_VIEW_COST = 128;
+
+/**
+ * Elements a run of `fp32` elements inside one fed chunk needs before the decoder
+ * copies it into the destination as a block. The copy takes two `Uint8Array` handles,
+ * one over the chunk and one over the destination, and then costs next to nothing per
+ * element; the element loop takes no handle and about 3 ns per element. A whole decode
+ * is even at about 30 elements (Node 24).
+ *
+ * @internal
+ */
+export const FP32_READ_COPY_MIN = 30;
+
+/**
+ * The `fp64` twin of {@link FP32_READ_COPY_MIN}; its element loop takes twice as long. Both
+ * bounds are past the 64 bytes described at {@link FP32_COPY_MIN}.
+ *
+ * @internal
+ */
+export const FP64_READ_COPY_MIN = 14;
 
 /**
  * Maximum nested-sequence depth (§4.9 / §6.2). An encoder must not open more

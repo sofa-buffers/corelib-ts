@@ -22,7 +22,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { FP64_HANDLE_MIN } from "../src/constants.js";
+import { FP64_READ_COPY_MIN } from "../src/constants.js";
 import {
   DecodeStatus,
   IStream,
@@ -164,18 +164,17 @@ describe("tryDecode", () => {
   it("keeps nothing of the caller's alive in the pool after an abort", async () => {
     // What `release()` is for, and why the sweep above cannot pin it: see
     // `helpers/retention.ts`. An abort *inside* a bulk float array is the case that
-    // installs all three of the things it drops — the hand-off destination, and,
-    // past FP64_HANDLE_MIN elements in the chunk, the `DataView` over the fed
-    // buffer that the run takes.
+    // installs what it drops. The run left in the chunk is long enough for the block
+    // copy, whose two handles must not stay either.
     let status: string = DecodeStatus.Complete;
     expect(
       await survivors(() => {
         const os = growingOStream();
-        os.writeFp64Array(1, Array.from({ length: 4 * FP64_HANDLE_MIN }, (_, i) => i + 0.5));
+        os.writeFp64Array(1, Array.from({ length: 4 * FP64_READ_COPY_MIN }, (_, i) => i + 0.5));
         // Cut a quarter of the elements short: the run left in the chunk is still
-        // well past the handle threshold, and the array is open when the bytes end.
-        const chunk = os.bytes().slice().subarray(0, os.bytes().length - FP64_HANDLE_MIN * 8);
-        const dest = new Float64Array(4 * FP64_HANDLE_MIN);
+        // well past the copy threshold, and the array is open when the bytes end.
+        const chunk = os.bytes().slice().subarray(0, os.bytes().length - FP64_READ_COPY_MIN * 8);
+        const dest = new Float64Array(4 * FP64_READ_COPY_MIN);
         const visitor: Visitor = { arrayBulk: () => ({ f64: dest }) };
         status = tryDecode(chunk, visitor);
         return { visitor, chunk, dest };

@@ -23,7 +23,6 @@ import { HI, LO } from "./bits64.js";
 // into a plain typed-array load instead of a method call.
 const SCRATCH_BUF = new ArrayBuffer(8);
 const SCRATCH = new DataView(SCRATCH_BUF);
-const SCRATCH_BYTES = new Uint8Array(SCRATCH_BUF);
 const SCRATCH_U32 = new Uint32Array(SCRATCH_BUF);
 const SCRATCH_F32 = new Float32Array(SCRATCH_BUF, 0, 1);
 const SCRATCH_F64 = new Float64Array(SCRATCH_BUF);
@@ -114,51 +113,77 @@ function patchFp64At(out: Uint8Array, top: number): void {
 }
 
 /**
+ * Bytes a run needs before {@link patchFp32NaNs} and {@link patchFp64NaNs} take a
+ * `DataView` of their own for it (CORELIB_PLAN §6.6.2), which costs ~129 ns.
+ */
+const PATCH_VIEW_MIN = 256;
+
+/**
  * Put the canonical `NaN` in place of every `NaN` among the fp32 elements already
- * written at `out[pos .. end)`; returns `end`.
+ * written at `out[pos .. end)`; returns `end`. `view`, if the caller has one, is a
+ * `DataView` over the memory of `out` from `out[0]` on.
  *
  * It tests the written bytes, not the source again: the source may be a view of the
- * memory the run was written to, and then no longer holds its elements. The top byte
- * rules out almost every element, so the loop reads that one alone, and four elements
- * per step: 15 Ir per element where one per step needs 25 (Callgrind, Node 24). Adding
- * 1 carries seven set exponent bits into bit 7.
+ * memory the run was written to, and then no longer holds its elements. A sum with a
+ * `NaN` in it is a `NaN`, so four elements take one test. ~0.7 ns per element, and ~1 ns
+ * where every element is a `NaN` (Node 24).
  */
-export function patchFp32NaNs(out: Uint8Array, pos: number, end: number): number {
-  let top = pos + 3;
-  for (; top < end - 12; top += 16) {
-    const hit =
-      ((out[top]! & 0x7f) + 1) |
-      ((out[top + 4]! & 0x7f) + 1) |
-      ((out[top + 8]! & 0x7f) + 1) |
-      ((out[top + 12]! & 0x7f) + 1);
-    if ((hit & 0x80) !== 0) {
-      patchFp32At(out, top);
-      patchFp32At(out, top + 4);
-      patchFp32At(out, top + 8);
-      patchFp32At(out, top + 12);
+export function patchFp32NaNs(out: Uint8Array, pos: number, end: number, view?: DataView): number {
+  let p = pos;
+  if (view === undefined) {
+    if (end - pos < PATCH_VIEW_MIN) {
+      for (let top = pos + 3; top < end; top += 4) patchFp32At(out, top);
+      return end;
+    }
+    view = new DataView(out.buffer, out.byteOffset);
+  }
+  for (; p < end - 12; p += 16) {
+    const a = view.getFloat32(p, true);
+    const b = view.getFloat32(p + 4, true);
+    const c = view.getFloat32(p + 8, true);
+    const d = view.getFloat32(p + 12, true);
+    const sum = a + b + c + d;
+    if (sum !== sum) {
+      if (a !== a) view.setUint32(p, 0x7fc00000, true);
+      if (b !== b) view.setUint32(p + 4, 0x7fc00000, true);
+      if (c !== c) view.setUint32(p + 8, 0x7fc00000, true);
+      if (d !== d) view.setUint32(p + 12, 0x7fc00000, true);
     }
   }
-  for (; top < end; top += 4) patchFp32At(out, top);
+  for (; p < end; p += 4) {
+    const v = view.getFloat32(p, true);
+    if (v !== v) view.setUint32(p, 0x7fc00000, true);
+  }
   return end;
 }
 
 /** The fp64 twin of {@link patchFp32NaNs}. */
-export function patchFp64NaNs(out: Uint8Array, pos: number, end: number): number {
-  let top = pos + 7;
-  for (; top < end - 24; top += 32) {
-    const hit =
-      ((out[top]! & 0x7f) + 1) |
-      ((out[top + 8]! & 0x7f) + 1) |
-      ((out[top + 16]! & 0x7f) + 1) |
-      ((out[top + 24]! & 0x7f) + 1);
-    if ((hit & 0x80) !== 0) {
-      patchFp64At(out, top);
-      patchFp64At(out, top + 8);
-      patchFp64At(out, top + 16);
-      patchFp64At(out, top + 24);
+export function patchFp64NaNs(out: Uint8Array, pos: number, end: number, view?: DataView): number {
+  let p = pos;
+  if (view === undefined) {
+    if (end - pos < PATCH_VIEW_MIN) {
+      for (let top = pos + 7; top < end; top += 8) patchFp64At(out, top);
+      return end;
+    }
+    view = new DataView(out.buffer, out.byteOffset);
+  }
+  for (; p < end - 24; p += 32) {
+    const a = view.getFloat64(p, true);
+    const b = view.getFloat64(p + 8, true);
+    const c = view.getFloat64(p + 16, true);
+    const d = view.getFloat64(p + 24, true);
+    const sum = a + b + c + d;
+    if (sum !== sum) {
+      if (a !== a) view.setBigUint64(p, 0x7ff8000000000000n, true);
+      if (b !== b) view.setBigUint64(p + 8, 0x7ff8000000000000n, true);
+      if (c !== c) view.setBigUint64(p + 16, 0x7ff8000000000000n, true);
+      if (d !== d) view.setBigUint64(p + 24, 0x7ff8000000000000n, true);
     }
   }
-  for (; top < end; top += 8) patchFp64At(out, top);
+  for (; p < end; p += 8) {
+    const v = view.getFloat64(p, true);
+    if (v !== v) view.setBigUint64(p, 0x7ff8000000000000n, true);
+  }
   return end;
 }
 
@@ -229,30 +254,82 @@ export function packFp64(out: Uint8Array, pos: number, value: number): number {
 }
 
 /**
- * {@link packFp32} without the `NaN` test, for an array loop that tests the whole
- * run at once. The bytes of a `NaN` are unspecified: the caller writes it again.
+ * Index of the first `NaN` in `values`, or -1. Eight elements per step, because the
+ * loop overhead is most of the cost of a scan: a sum with a `NaN` in it is a `NaN`.
+ * A sum can also be a `NaN` without one (`+inf` and `-inf`, or fp64 values that
+ * overflow both ways), so a step that hits is searched element by element.
  */
-export function packFp32Unchecked(out: Uint8Array, pos: number, value: number): number {
-  SCRATCH.setFloat32(0, value, true);
-  out[pos] = SCRATCH_BYTES[0]!;
-  out[pos + 1] = SCRATCH_BYTES[1]!;
-  out[pos + 2] = SCRATCH_BYTES[2]!;
-  out[pos + 3] = SCRATCH_BYTES[3]!;
-  return pos + 4;
+export function firstNaN(values: Float32Array | Float64Array): number {
+  const n = values.length;
+  const n8 = n & ~7;
+  let i = 0;
+  for (; i < n8; i += 8) {
+    const s =
+      values[i]! +
+      values[i + 1]! +
+      values[i + 2]! +
+      values[i + 3]! +
+      values[i + 4]! +
+      values[i + 5]! +
+      values[i + 6]! +
+      values[i + 7]!;
+    if (s !== s) {
+      for (let k = i; k < i + 8; k++) if (values[k] !== values[k]) return k;
+    }
+  }
+  for (; i < n; i++) if (values[i] !== values[i]) return i;
+  return -1;
 }
 
-/** The fp64 twin of {@link packFp32Unchecked}. */
-export function packFp64Unchecked(out: Uint8Array, pos: number, value: number): number {
-  SCRATCH.setFloat64(0, value, true);
-  out[pos] = SCRATCH_BYTES[0]!;
-  out[pos + 1] = SCRATCH_BYTES[1]!;
-  out[pos + 2] = SCRATCH_BYTES[2]!;
-  out[pos + 3] = SCRATCH_BYTES[3]!;
-  out[pos + 4] = SCRATCH_BYTES[4]!;
-  out[pos + 5] = SCRATCH_BYTES[5]!;
-  out[pos + 6] = SCRATCH_BYTES[6]!;
-  out[pos + 7] = SCRATCH_BYTES[7]!;
-  return pos + 8;
+/**
+ * Index of the last `NaN` in `values`, given that the one at `first` is the first.
+ * Together the two searches pass over an array with one `NaN` once.
+ */
+function lastNaN(values: Float32Array | Float64Array, first: number): number {
+  let i = values.length - 1;
+  for (; i - 7 > first; i -= 8) {
+    const s =
+      values[i]! +
+      values[i - 1]! +
+      values[i - 2]! +
+      values[i - 3]! +
+      values[i - 4]! +
+      values[i - 5]! +
+      values[i - 6]! +
+      values[i - 7]!;
+    if (s !== s) {
+      for (let k = i; k > i - 8; k--) if (values[k] !== values[k]) return k;
+    }
+  }
+  for (; i > first; i--) if (values[i] !== values[i]) return i;
+  return first;
+}
+
+/**
+ * Copy a typed array of the wire's own element width to `out` at `pos` as a block, then
+ * put the canonical `NaN` in place of every `NaN`; returns the position behind it.
+ * Little-endian hosts only: there the source already holds the wire bytes.
+ *
+ * `first` is {@link firstNaN} of `values`, taken by the caller. Both searches run on the
+ * source before the copy, because the source may be a view of the memory it is copied
+ * to. They bound the stretch between the first and the last `NaN`, so the pass over the
+ * written bytes covers that stretch alone.
+ */
+export function copyFloats(
+  values: Float32Array | Float64Array,
+  first: number,
+  out: Uint8Array,
+  pos: number,
+): number {
+  const size = values.BYTES_PER_ELEMENT;
+  const bytes = values.length * size;
+  const last = first < 0 ? first : lastNaN(values, first);
+  out.set(new Uint8Array(values.buffer, values.byteOffset, bytes), pos);
+  if (first >= 0) {
+    if (size === 4) patchFp32NaNs(out, pos + first * 4, pos + last * 4 + 4);
+    else patchFp64NaNs(out, pos + first * 8, pos + last * 8 + 8);
+  }
+  return pos + bytes;
 }
 
 /**
