@@ -24,7 +24,7 @@ import {
   type FlushSink,
   type Visitor,
 } from "../src/index.js";
-import { FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../src/constants.js";
+import { FLOAT_VIEW_COST, FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../src/constants.js";
 import { arrayWire, floatsOf, payloadOf, scalarWire, type FloatBits } from "./helpers/float-wire.js";
 import { bytesToHex } from "./helpers/hex.js";
 import { TranscodeVisitor } from "./helpers/recording-visitor.js";
@@ -73,10 +73,29 @@ function canonical(bits: FloatBits): FloatBits {
   return NAN64.some(([, n]) => n === bits) ? CANONICAL64 : bits;
 }
 
+/**
+ * An encoder that has already written enough short float arrays to hold its `DataView`
+ * over `memory`, so the next short array goes out through that.
+ */
+function warmStream(memory: Uint8Array): OStream {
+  const os = new OStream(memory);
+  for (let i = 0; i < FLOAT_VIEW_COST; i++) {
+    os.reset();
+    os.writeFp32Array(1, [1, 2]);
+  }
+  os.reset();
+  return os;
+}
+
 /** The output buffers of the matrix: one block, and streams down to one byte. */
 const BUFFERS: [string, (write: (os: OStream) => void) => string][] = [
   ["one buffer", (write) => {
     const os = new OStream(new Uint8Array(1 << 14));
+    write(os);
+    return bytesToHex(os.bytes());
+  }],
+  ["a reused buffer", (write) => {
+    const os = warmStream(new Uint8Array(1 << 14));
     write(os);
     return bytesToHex(os.bytes());
   }],
@@ -130,7 +149,7 @@ const ARRAY64: [string, (os: OStream, id: number, bits: bigint[]) => void][] = [
 ];
 
 /** Both sides of the bulk thresholds and of the eight-element scan step. */
-const LENGTHS = [1, 2, 5, 8, 15, 16, 17, 23, 63, 64, 65, 71, 200];
+const LENGTHS = [1, 2, 5, 8, 15, 16, 17, 23, 39, 40, 41, 63, 64, 65, 71, 200];
 
 describe("a scalar NaN is written in its canonical encoding (§4.6)", () => {
   for (const [buffer, encode] of BUFFERS) {
@@ -243,14 +262,15 @@ describe("a source inside the output buffer's own memory (§4.8)", () => {
     bits: readonly FloatBits[],
     write: (os: OStream, source: Uint8Array) => void,
     width: 1 | 4 | 8,
+    warm: boolean,
   ): string {
     const memory = new Uint8Array(1 << 12);
+    const os = warm ? warmStream(memory) : new OStream(memory);
     const payload = Uint8Array.from(payloadOf(...bits));
     if (BIG_ENDIAN_HOST) {
       for (let i = 0; i < payload.length; i += width) payload.subarray(i, i + width).reverse();
     }
     memory.set(payload, START);
-    const os = new OStream(memory);
     write(os, memory.subarray(START, START + payload.length));
     return bytesToHex(os.bytes());
   }
@@ -259,38 +279,38 @@ describe("a source inside the output buffer's own memory (§4.8)", () => {
     ["writeFp32ArrayRaw", (os, s) => os.writeFp32ArrayRaw(1, s), 1],
   ];
 
-  for (const [name, write, width] of IN_PLACE32) {
-    it(`${name} finds the NaN and touches nothing else`, () => {
+  for (const warm of [false, true]) for (const [name, write, width] of IN_PLACE32) {
+    it(`${name}${warm ? ", reused encoder," : ""} finds the NaN and touches nothing else`, () => {
       for (const n of LENGTHS) {
         for (let at = 0; at < n; at++) {
           const w: number[] = new Array<number>(n).fill(0x3fc00000);
           w[at] = 0xff800001;
-          expect(encodeInPlace(w, write, width), `${at} of ${n}`).toBe(
+          expect(encodeInPlace(w, write, width, warm), `${at} of ${n}`).toBe(
             bytesToHex(arrayWire(1, w.map(canonical))),
           );
         }
         // Infinities send the run through the second pass; the other words are ordinary
         // values that read as a NaN when they are looked at out of step.
         const w = Array.from({ length: n }, (_, i) => [0x7f800000, 0xff800000, 0x00ff8001, 0x7fff7f][i % 4]!);
-        expect(encodeInPlace(w, write, width), `${n}`).toBe(bytesToHex(arrayWire(1, w)));
+        expect(encodeInPlace(w, write, width, warm), `${n}`).toBe(bytesToHex(arrayWire(1, w)));
       }
     });
   }
 
-  it("writeFp64Array finds the NaN and touches nothing else", () => {
+  for (const warm of [false, true]) it(`writeFp64Array${warm ? ", reused encoder," : ""} finds the NaN and touches nothing else`, () => {
     const write = (os: OStream, s: Uint8Array): void =>
       os.writeFp64Array(1, new Float64Array(s.buffer, s.byteOffset, s.length / 8));
     for (const n of LENGTHS) {
       for (let at = 0; at < n; at++) {
         const w: bigint[] = new Array<bigint>(n).fill(0x3ff8000000000000n);
         w[at] = 0xfff0000000000001n;
-        expect(encodeInPlace(w, write, 8), `${at} of ${n}`).toBe(
+        expect(encodeInPlace(w, write, 8, warm), `${at} of ${n}`).toBe(
           bytesToHex(arrayWire(1, w.map(canonical))),
         );
       }
       const w = Array.from({ length: n }, (_, i) =>
         [0x7ff0000000000000n, 0xfff0000000000000n, 0x0000fff800000001n, 0x00007ff8ff7fff7fn][i % 4]!);
-      expect(encodeInPlace(w, write, 8), `${n}`).toBe(bytesToHex(arrayWire(1, w)));
+      expect(encodeInPlace(w, write, 8, warm), `${n}`).toBe(bytesToHex(arrayWire(1, w)));
     }
   });
 });

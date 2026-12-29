@@ -35,8 +35,8 @@ import {
   ArrayKind,
   DecodeStatus,
   FIXLEN_MAX,
-  FP32_HANDLE_MIN,
-  FP64_HANDLE_MIN,
+  FP32_READ_COPY_MIN,
+  FP64_READ_COPY_MIN,
   FixlenSubtype,
   ID_MAX,
   MAX_DEPTH,
@@ -48,6 +48,7 @@ import { SofabError, SofabErrorCode, argumentError, invalidMsgError } from "../e
 import { Long } from "../long.js";
 import { HI, LO, joinI64, joinU64 } from "../varint/bits64.js";
 import { fp32FromBits, fp64FromBits } from "../varint/num64.js";
+import { copyElements, readFp32s, readFp64s } from "./floats.js";
 import { SKIP } from "./skip.js";
 import type {
   ArrayTarget,
@@ -71,6 +72,11 @@ const enum S {
 }
 
 const TWO32 = 0x1_0000_0000; // 2^32, for combining the 32-bit halves
+
+/** The `fixlen_word` of an fp32: length 4, subtype `Fp32` (MESSAGE_SPEC §4.6). */
+const FP32_WORD = 0x20;
+/** The `fixlen_word` of an fp64: length 8, subtype `Fp64`. */
+const FP64_WORD = 0x41;
 
 type TypedIntCtor =
   | Uint8ArrayConstructor
@@ -290,24 +296,6 @@ export class DecoderState {
    */
   private refusal: SofabError | null = null;
 
-  /**
-   * A `DataView` over the chunk currently being fed, and the chunk it addresses —
-   * the **language-forced handle** of CORELIB_PLAN §6.6.2, and the only way
-   * JavaScript lets a reader take an IEEE-754 value from a byte offset. Without it
-   * a float costs four or eight byte loads, a shift ladder and a round trip
-   * through a scratch word; with it, one call.
-   *
-   * It qualifies because it carries no message bytes (it addresses the *caller's*
-   * chunk) and no wire number sizes it (its extent is the chunk's). Built lazily
-   * and only where it pays: a float **array** whose remaining run inside this chunk
-   * clears {@link FP32_HANDLE_MIN} / {@link FP64_HANDLE_MIN}. A scalar float, a
-   * short array, a message with no float at all, and a byte-at-a-time feed each
-   * build none. Once built it is kept while the same chunk is being fed, and it
-   * never leaves this class.
-   */
-  private view: DataView | null = null;
-  private viewOf: Uint8Array | null = null;
-
   /** The current field's id. */
   private id = 0;
 
@@ -392,12 +380,6 @@ export class DecoderState {
    * opens. `have` is the one exception and *is* cleared: the `S.ArrayFp` bulk loop
    * reads it to decide whether an element is half-arrived.
    *
-   * `view`/`viewOf` are not cleared either, and deliberately: {@link dataView}
-   * keys the cached handle on the chunk it addresses, so a stale one is rebuilt the
-   * moment a different chunk arrives and reused — correctly — when the same buffer
-   * is decoded again. {@link release} still drops it, which is where it matters:
-   * a pooled machine must not keep the caller's last chunk alive between calls.
-   *
    * Clearing them all anyway cost 5573 → 5324 Ir/op on `decode: typical message`
    * (~4.5%), which is what a 21-field wipe costs when the message is 37 bytes. The
    * invariant is held by `pooled-decoder-state.test.ts`, which aborts a decode in
@@ -418,13 +400,11 @@ export class DecoderState {
 
   /**
    * Drop the references a pooled machine would otherwise keep alive: the caller's
-   * visitor, and the handle onto the caller's chunk.
+   * visitor and its array destination.
    */
   release(): void {
     this.root = SKIP;
     this.cur = SKIP;
-    this.view = null;
-    this.viewOf = null;
     // A decode aborted inside an array leaves the visitor's destination here;
     // a pooled machine must not keep it alive (see {@link bulk}), and the slots
     // that decode never reached are zeroed first — this is where a truncated
@@ -603,7 +583,30 @@ export class DecoderState {
             continue;
           }
           if (type === WireType.Fixlen) {
-            const w = this.varintQuick(input, i, n);
+            // The same one-byte read once more. A float's word is always one byte, and
+            // with its payload in this chunk the field is finished here: the word
+            // settles both the subtype and the width that {@link fixlenWord} checks.
+            let w: number;
+            const b0 = i < n ? input[i]! : 0x80;
+            if (b0 === FP32_WORD && n - i > 4) {
+              const lo = u32le(input, i + 1);
+              i += 5;
+              // The bits are what came off the wire, handed over beside the value because
+              // a double cannot carry an fp32 signaling NaN.
+              this.cur.fp32?.(id, fp32FromBits(lo), lo);
+              continue;
+            }
+            if (b0 === FP64_WORD && n - i > 8) {
+              const v = fp64FromBits(u32le(input, i + 1), u32le(input, i + 5));
+              i += 9;
+              this.cur.fp64?.(id, v);
+              continue;
+            }
+            if (b0 < 0x80) {
+              this.vLo = b0;
+              this.vHi = 0;
+              w = i + 1;
+            } else w = this.varintQuick(input, i, n);
             if (w < 0) {
               this.state = S.FixlenWord;
               continue;
@@ -611,7 +614,23 @@ export class DecoderState {
             i = this.fixlenWord(input, w, n);
             continue;
           }
-          // Arrays and sequence starts have no inline form worth writing: an
+          // A short float array whose count and element word are one byte each, both in
+          // this chunk: the two words are taken here and the elements in one call. The
+          // rules are those of the switch below, through the same methods.
+          if (type === WireType.ArrayFixlen && n - i > 1 && input[i]! < 0x80 && input[i + 1]! < 0x80) {
+            this.arrIsFixlen = true;
+            this.arrCount = input[i]!;
+            this.arrIndex = 0;
+            this.vLo = input[i + 1]!;
+            this.vHi = 0;
+            i += 2;
+            this.beginFpArray();
+            if (this.bulk !== null) {
+              i = this.fpBulkArm(input, i, n, this.arrCount, this.need, this.arrKind === ArrayKind.Fp32);
+            }
+            continue;
+          }
+          // Other arrays and sequence starts have no inline form worth writing: an
           // array is driven by the element loops in the switch, and a sequence
           // start is one call either way.
           this.dispatch(type);
@@ -808,30 +827,17 @@ export class DecoderState {
         }
 
         case S.ArrayElemWord: {
-          i = this.varintStep(input, i);
-          if (!this.vComplete) return;
-          const sub = this.vLo & 7;
-          const size = this.vUpper();
-          if (sub === FixlenSubtype.Fp32 && size === 4) {
-            this.arrKind = ArrayKind.Fp32;
-            this.fpBegin(4);
-          } else if (sub === FixlenSubtype.Fp64 && size === 8) {
-            this.arrKind = ArrayKind.Fp64;
-            this.fpBegin(8);
+          // Both valid words are one byte, so this one too is read without a call.
+          const b0 = this.vBytes === 0 ? input[i]! : 0x80;
+          if (b0 < 0x80) {
+            this.vLo = b0;
+            this.vHi = 0;
+            i += 1;
           } else {
-            this.fail("invalid fixlen array element type");
+            i = this.varintStep(input, i);
+            if (!this.vComplete) return;
           }
-          if (this.arrCount === 0) {
-            // §4.8: an empty fixlen array is [ header ][ count = 0 ][ fixlen_word ]
-            // with no payload — the word above yielded the true element kind.
-            this.cur.arrayBegin?.(this.id, this.arrKind, 0);
-            this.askBulk(this.arrKind, 0);
-            this.endArray();
-          } else {
-            this.state = S.ArrayFp;
-            this.cur.arrayBegin?.(this.id, this.arrKind, this.arrCount);
-            this.askBulk(this.arrKind, this.arrCount);
-          }
+          this.beginFpArray();
           break;
         }
 
@@ -929,6 +935,35 @@ export class DecoderState {
     this.bulk = null;
     this.bulk64 = null;
     return e;
+  }
+
+  /**
+   * Act on a complete array `fixlen_word` in the varint accumulator: settle the element
+   * kind, announce the array of {@link arrCount} elements and ask for its destination.
+   */
+  private beginFpArray(): void {
+    const sub = this.vLo & 7;
+    const size = this.vUpper();
+    if (sub === FixlenSubtype.Fp32 && size === 4) {
+      this.arrKind = ArrayKind.Fp32;
+      this.fpBegin(4);
+    } else if (sub === FixlenSubtype.Fp64 && size === 8) {
+      this.arrKind = ArrayKind.Fp64;
+      this.fpBegin(8);
+    } else {
+      this.fail("invalid fixlen array element type");
+    }
+    if (this.arrCount === 0) {
+      // §4.8: an empty fixlen array is [ header ][ count = 0 ][ fixlen_word ]
+      // with no payload — the word above yielded the true element kind.
+      this.cur.arrayBegin?.(this.id, this.arrKind, 0);
+      this.askBulk(this.arrKind, 0);
+      this.endArray();
+    } else {
+      this.state = S.ArrayFp;
+      this.cur.arrayBegin?.(this.id, this.arrKind, this.arrCount);
+      this.askBulk(this.arrKind, this.arrCount);
+    }
   }
 
   /**
@@ -2281,55 +2316,31 @@ export class DecoderState {
       const t = this.bulk as FloatArrayTarget;
       const run = Math.min(count - this.arrIndex, ((n - i) / size) | 0);
       let idx = this.arrIndex;
-      const bitsOut = this.bulkMode === BM.F32Bits ? t.bits! : null;
-      if (run >= (isFp32 ? FP32_HANDLE_MIN : FP64_HANDLE_MIN)) {
-        // Past the threshold the handle pays for itself — for the wire words as
-        // much as for the values: one `getUint32` beats four byte loads and a
-        // shift per element (an fp32 run into `bits` measured 80 934 -> 37 611
-        // Ir/op over 1000 elements).
-        const dv = this.dataView(input);
-        if (bitsOut !== null) {
-          for (let k = 0; k < run; k++) {
-            bitsOut[idx++] = dv.getUint32(i, true);
-            i += 4;
-          }
-        } else if (isFp32) {
-          const out = t.f32!;
-          for (let k = 0; k < run; k++) {
-            const v = dv.getFloat32(i, true);
-            if (v === v) out[idx] = v;
-            else this.f32StoreWord(out, idx, dv.getUint32(i, true));
-            idx++;
-            i += 4;
-          }
-        } else {
-          const out = t.f64!;
-          for (let k = 0; k < run; k++) {
-            out[idx++] = dv.getFloat64(i, true);
-            i += 8;
-          }
-        }
-      } else if (bitsOut !== null) {
-        // Below it, byte loads and no handle at all — the §6.6.2 count is the
-        // one `fpDrain` already justified, unchanged by this hand-off.
+      if (run >= (isFp32 ? FP32_READ_COPY_MIN : FP64_READ_COPY_MIN) && LO === 0) {
+        const out = isFp32 ? (this.bulkMode === BM.F32Bits ? t.bits! : t.f32!) : t.f64!;
+        copyElements(input, i, out, idx, run * size);
+        idx += run;
+        i += run * size;
+      } else if (!isFp32) {
+        readFp64s(input, i, t.f64!, idx, run);
+        idx += run;
+        i += run * 8;
+      } else if (this.bulkMode === BM.F32Bits) {
+        const out = t.bits!;
         for (let k = 0; k < run; k++) {
-          bitsOut[idx++] = u32le(input, i);
-          i += 4;
-        }
-      } else if (isFp32) {
-        const out = t.f32!;
-        for (let k = 0; k < run; k++) {
-          const w = u32le(input, i);
-          if ((w & 0x7fffffff) > 0x7f800000) this.f32StoreWord(out, idx, w);
-          else out[idx] = fp32FromBits(w);
-          idx++;
+          out[idx++] = u32le(input, i);
           i += 4;
         }
       } else {
-        const out = t.f64!;
-        for (let k = 0; k < run; k++) {
-          out[idx++] = fp64FromBits(u32le(input, i), u32le(input, i + 4));
-          i += 8;
+        const out = t.f32!;
+        const end = idx + run;
+        for (;;) {
+          const got = readFp32s(input, i, out, idx, end - idx);
+          idx += got;
+          i += got * 4;
+          if (idx === end) break;
+          this.f32StoreWord(out, idx++, u32le(input, i));
+          i += 4;
         }
       }
       this.arrIndex = idx;
@@ -2731,18 +2742,6 @@ export class DecoderState {
     return (this.vHi >>> 0) * (TWO32 / 8) + (this.vLo >>> 3);
   }
 
-  /**
-   * The handle over `input`, built on demand and reused while the same chunk is
-   * being fed (see {@link view}).
-   */
-  private dataView(input: Uint8Array): DataView {
-    if (this.viewOf !== input) {
-      this.view = new DataView(input.buffer, input.byteOffset, input.byteLength);
-      this.viewOf = input;
-    }
-    return this.view!;
-  }
-
   /** Accumulate up to `need` raw float bytes into {@link fpLo} / {@link fpHi}. */
   private fpStep(input: Uint8Array, i: number, n: number): number {
     let have = this.have;
@@ -2768,8 +2767,8 @@ export class DecoderState {
 
 /**
  * The four little-endian bytes at `i` as one unsigned 32-bit word — the float
- * routes that do not clear the {@link FP32_HANDLE_MIN} threshold read their raw
- * bits this way, with no handle over the chunk.
+ * routes below {@link FP32_READ_COPY_MIN} read their raw bits this way, with no
+ * handle over the chunk.
  */
 function u32le(b: Uint8Array, i: number): number {
   return (b[i]! | (b[i + 1]! << 8) | (b[i + 2]! << 16) | (b[i + 3]! << 24)) >>> 0;

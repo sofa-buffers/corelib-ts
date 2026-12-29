@@ -39,6 +39,9 @@
 import {
   ARRAY_MAX,
   FIXLEN_MAX,
+  FLOAT_VIEW_COST,
+  FLOAT_VIEW_MAX,
+  FP32_COPY_MIN,
   FixlenSubtype,
   ID_MAX,
   MAX_DEPTH,
@@ -50,6 +53,7 @@ import {
   argumentError,
   bufferFullError,
 } from "../errors.js";
+import { jsKernel, packFp32View, packFp64View } from "../backend/js.js";
 import {
   getKernel,
   type Kernel,
@@ -65,9 +69,11 @@ import {
 import {
   FP32_NAN,
   FP64_NAN_HI,
+  copyFloats,
   fp32Bits,
   fp64BitsHi,
   fp64BitsLo,
+  firstNaN,
   isFp32NaN,
   isFp64NaN,
   packFp32,
@@ -238,6 +244,13 @@ export class OStream implements ByteSink {
    */
   private installs = 0;
   private readonly kernel: Kernel;
+  /**
+   * A handle over {@link buf} for short float arrays (CORELIB_PLAN §6.6.2), built by
+   * {@link floatView}, one per installed buffer at most.
+   */
+  private view: DataView | null = null;
+  /** Elements written without {@link view} since the buffer was installed. */
+  private viewDue = 0;
 
   /**
    * Encoder over a caller buffer, optionally draining to `flush` as it fills.
@@ -250,7 +263,7 @@ export class OStream implements ByteSink {
    *
    * Constructing one is the only allocating step (§6.6): it sizes the hold-back
    * run from `MAX_DEPTH` and reads the active kernel once. No `write*` call after
-   * that allocates anything.
+   * that allocates anything but the handles §6.6.2 allows, over float and 64-bit arrays.
    */
   constructor(buffer: Uint8Array, offset = 0, flush?: FlushSink) {
     this.kernel = getKernel();
@@ -378,6 +391,8 @@ export class OStream implements ByteSink {
     // Counted *after* the checks: a rejected buffer is not an installation, and
     // a flush in progress must still see the one it handed over (§5.1).
     this.installs++;
+    this.view = null;
+    this.viewDue = 0;
   }
 
   /**
@@ -784,7 +799,7 @@ export class OStream implements ByteSink {
     // [ fixlen_word ] with no elements.
     this.putVarintNum(4 * 8 + FixlenSubtype.Fp32);
     if (this.reserveBulk(values.length * 4)) {
-      this.pos = this.kernel.packFp32Array(values, this.buf, this.pos);
+      this.pos = this.packFp32s(values);
     } else {
       for (let i = 0; i < values.length; i++) this.putFp32(values[i]!);
     }
@@ -805,7 +820,16 @@ export class OStream implements ByteSink {
     }
     this.arrayHead(id, WireType.ArrayFixlen, payload.length >> 2);
     this.putVarintNum(4 * 8 + FixlenSubtype.Fp32);
-    if (mayHoldFp32NaN(payload)) this.writeFp32RawChecked(payload);
+    if (LO === 0 && (payload.byteOffset & 3) === 0 && payload.length >= FP32_COPY_MIN * 4) {
+      // Aligned bytes of a little-endian host are the elements, and those take less than
+      // the bytes to search.
+      const values = new Float32Array(payload.buffer, payload.byteOffset, payload.length >> 2);
+      const first = firstNaN(values);
+      if (first < 0) this.writeRaw(payload);
+      else if (this.reserveBulk(payload.length)) {
+        this.pos = copyFloats(values, first, this.buf, this.pos);
+      } else this.putFp32Words(values);
+    } else if (mayHoldFp32NaN(payload)) this.writeFp32RawChecked(payload);
     else this.writeRaw(payload);
   }
 
@@ -818,7 +842,7 @@ export class OStream implements ByteSink {
     // [ fixlen_word ] with no elements.
     this.putVarintNum(8 * 8 + FixlenSubtype.Fp64);
     if (this.reserveBulk(values.length * 8)) {
-      this.pos = this.kernel.packFp64Array(values, this.buf, this.pos);
+      this.pos = this.packFp64s(values);
     } else {
       for (let i = 0; i < values.length; i++) this.putFp64(values[i]!);
     }
@@ -1034,6 +1058,39 @@ export class OStream implements ByteSink {
     }
   }
 
+  /** The kernel's `packFp32Array` at the cursor, through {@link view} where that is faster. */
+  private packFp32s(values: ArrayLike<number>): number {
+    const n = values.length;
+    if (n < FLOAT_VIEW_MAX && this.kernel === jsKernel) {
+      const view = this.view ?? this.floatView(n);
+      if (view !== null) return packFp32View(view, values, this.buf, this.pos);
+    }
+    return this.kernel.packFp32Array(values, this.buf, this.pos);
+  }
+
+  /** The fp64 twin of {@link packFp32s}. */
+  private packFp64s(values: ArrayLike<number>): number {
+    const n = values.length;
+    if (n < FLOAT_VIEW_MAX && this.kernel === jsKernel) {
+      // A view saves about twice as much on an fp64 element as on an fp32 one.
+      const view = this.view ?? this.floatView(2 * n);
+      if (view !== null) return packFp64View(view, values, this.buf, this.pos);
+    }
+    return this.kernel.packFp64Array(values, this.buf, this.pos);
+  }
+
+  /**
+   * The `DataView` over the installed buffer for short float arrays, or `null` as long
+   * as it has not paid for itself: `n` more elements are counted, and the view is built
+   * once the elements written without it would have earned its cost. So an encoder that
+   * writes one small message never builds it, and one that is reused builds it once.
+   */
+  private floatView(n: number): DataView | null {
+    this.viewDue += n;
+    if (this.viewDue < FLOAT_VIEW_COST) return null;
+    return (this.view = new DataView(this.buf.buffer, this.buf.byteOffset));
+  }
+
   /**
    * Write the 4 little-endian bytes of an fp32 (§4.6).
    *
@@ -1091,7 +1148,7 @@ export class OStream implements ByteSink {
     this.arrayHead(id, WireType.ArrayFixlen, values.length);
     this.putVarintNum(4 * 8 + FixlenSubtype.Fp32);
     if (this.reserveBulk(values.length * 4)) {
-      this.pos = this.kernel.packFp32Array(values, this.buf, this.pos);
+      this.pos = this.packFp32s(values);
     } else {
       this.putFp32Words(values);
     }
