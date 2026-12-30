@@ -1,6 +1,6 @@
 /**
  * The two routes of the decoder's float-array fill, the block copy and the element loop,
- * give the same bits for every length around their thresholds, for every chunk size and
+ * give the same values for every length around their thresholds, for every chunk size and
  * for every kind of element, and they touch nothing outside the array.
  */
 
@@ -42,13 +42,6 @@ const WIDTHS: Width[] = [
     target: (memory, n) => ({ mode: BulkMode.F32, f32: new Float32Array(memory, 8, n) }),
   },
   {
-    name: "fp32 into bits",
-    size: 4,
-    min: FP32_READ_COPY_MIN,
-    bits: (n) => Array.from({ length: n }, (_, i) => SPECIAL32[(i * 7 + n) % SPECIAL32.length]!),
-    target: (memory, n) => ({ mode: BulkMode.F32Bits, bits: new Uint32Array(memory, 8, n) }),
-  },
-  {
     name: "fp64 into f64",
     size: 8,
     min: FP64_READ_COPY_MIN,
@@ -67,7 +60,25 @@ function expected(bits: FloatBits[], size: number): Uint8Array {
   return memory;
 }
 
-describe("a float array is filled with its exact bits, by either route", () => {
+/**
+ * `memory` with every NaN element replaced by the canonical one: which NaN a decoded one
+ * is has no meaning (§4.6) and is the engine's choice where it goes through a `number`.
+ */
+function nansAlike(memory: Uint8Array, size: number): Uint8Array {
+  const body = memory.buffer.slice(8, memory.length - 8) as ArrayBuffer;
+  if (size === 4) {
+    const w = new Uint32Array(body);
+    w.forEach((x, i) => void ((x & 0x7fffffff) > 0x7f800000 && (w[i] = 0x7fc00000)));
+  } else {
+    const w = new BigUint64Array(body);
+    w.forEach((x, i) => void ((x & (2n ** 63n - 1n)) > 0x7ffn << 52n && (w[i] = 0x7ff8n << 48n)));
+  }
+  const out = memory.slice();
+  out.set(new Uint8Array(body), 8);
+  return out;
+}
+
+describe("a float array is filled with its values, by either route", () => {
   for (const w of WIDTHS) {
     it(`${w.name}, in one feed`, () => {
       for (const n of lengths(w.min)) {
@@ -81,7 +92,9 @@ describe("a float array is filled with its exact bits, by either route", () => {
           decode(chunk.subarray(shift, shift + wire.length), {
             arrayBulk: () => w.target(memory.buffer, n),
           });
-          expect(memory, `${n} at ${shift}`).toEqual(expected(bits, w.size));
+          expect(nansAlike(memory, w.size), `${n} at ${shift}`).toEqual(
+            nansAlike(expected(bits, w.size), w.size),
+          );
         }
       }
     });
@@ -105,7 +118,9 @@ describe("a float array is filled with its exact bits, by either route", () => {
           }
           expect(status).toBe(DecodeStatus.Complete);
           expect(ended).toBe(1);
-          expect(memory, `${n} by ${size}`).toEqual(expected(bits, w.size));
+          expect(nansAlike(memory, w.size), `${n} by ${size}`).toEqual(
+            nansAlike(expected(bits, w.size), w.size),
+          );
         }
       }
     });
@@ -125,7 +140,9 @@ describe("a float array is filled with its exact bits, by either route", () => {
           ).toThrow(/truncated/);
           const zero: FloatBits = w.size === 4 ? 0 : 0n;
           const want = bits.map((b, i) => (i < kept ? b : zero));
-          expect(memory, `${kept} + ${extra}`).toEqual(expected(want, w.size));
+          expect(nansAlike(memory, w.size), `${kept} + ${extra}`).toEqual(
+            nansAlike(expected(want, w.size), w.size),
+          );
         }
       }
     });

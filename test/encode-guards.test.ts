@@ -154,25 +154,6 @@ describe("array elements are range-checked on the streaming path too", () => {
   });
 });
 
-describe("writeFp32ArrayRaw takes whole 4-byte elements only (§4.8)", () => {
-  it.each([1, 2, 3, 5, 6, 7, 9])("rejects a %i-byte payload", (n) => {
-    const os = growingOStream();
-    expect(codeOf(() => os.writeFp32ArrayRaw(1, new Uint8Array(n)))).toBe(
-      SofabErrorCode.Argument,
-    );
-    expect(os.bytesUsed).toBe(0);
-  });
-
-  it.each([0, 4, 8, 12])("accepts a %i-byte payload as %i/4 elements", (n) => {
-    const os = growingOStream();
-    os.writeFp32ArrayRaw(1, new Uint8Array(n));
-    let count = -1;
-    const sink: Visitor = { arrayBegin: (_id, _kind, c) => void (count = c) };
-    decode(os.bytes(), sink);
-    expect(count).toBe(n / 4);
-  });
-});
-
 describe("the one-byte sequence-end marker (§4.9)", () => {
   /** A stream on an `n`-byte buffer with no sink and no owner: it cannot grow. */
   function fixed(n: number): OStream {

@@ -32,7 +32,7 @@ export class TranscodeVisitor implements Visitor {
     kind: ArrayKind;
     id: number;
     vals: (bigint | number)[];
-    words?: Uint32Array;
+    f32?: Float32Array;
     f64?: Float64Array;
   } | null = null;
   private fix: { sub: FixlenSubtype; id: number; buf: Uint8Array; got: number } | null = null;
@@ -40,15 +40,14 @@ export class TranscodeVisitor implements Visitor {
   constructor(private readonly out: OStream) {}
 
   /**
-   * Array elements arrive only here. `fp32` takes the **bits** destination rather
-   * than the value one, so a transcode drives the raw-bits writers. They reproduce the
-   * wire exactly except for a NaN, which goes out as the canonical one (§4.6).
+   * Array elements arrive only here. A NaN goes back out as the canonical one (§4.6),
+   * everything else reproduces the wire exactly.
    */
   arrayBulk(_id: number, kind: ArrayKind, count: number): ArrayTarget | null {
     const a = this.array!;
     if (kind === ArrayKind.Fp32) {
-      a.words = new Uint32Array(count);
-      return { bits: a.words };
+      a.f32 = new Float32Array(count);
+      return { f32: a.f32 };
     }
     if (kind === ArrayKind.Fp64) {
       a.f64 = new Float64Array(count);
@@ -65,9 +64,8 @@ export class TranscodeVisitor implements Visitor {
   signed(id: number, value: number | bigint): void {
     this.out.writeSigned(id, value);
   }
-  fp32(id: number, _value: number, bits: number): void {
-    // The raw-bits writer, for the same reason as in arrayBulk.
-    this.out.writeFp32Bits(id, bits);
+  fp32(id: number, value: number): void {
+    this.out.writeFp32(id, value);
   }
   fp64(id: number, value: number): void {
     this.out.writeFp64(id, value);
@@ -88,14 +86,8 @@ export class TranscodeVisitor implements Visitor {
     this.array = null;
     if (a.kind === ArrayKind.Unsigned) this.out.writeUnsignedArray(id, a.vals);
     else if (a.kind === ArrayKind.Signed) this.out.writeSignedArray(id, a.vals);
-    else if (a.kind === ArrayKind.Fp32) {
-      // Re-emit from the raw element words.
-      const words = a.words ?? new Uint32Array(0);
-      const payload = new Uint8Array(words.length * 4);
-      const dv = new DataView(payload.buffer);
-      words.forEach((b, k) => dv.setUint32(k * 4, b >>> 0, true));
-      this.out.writeFp32ArrayRaw(id, payload);
-    } else this.out.writeFp64Array(id, a.f64 ?? []);
+    else if (a.kind === ArrayKind.Fp32) this.out.writeFp32Array(id, a.f32 ?? []);
+    else this.out.writeFp64Array(id, a.f64 ?? []);
   }
 
   sequenceBegin(id: number): void {

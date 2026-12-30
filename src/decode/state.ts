@@ -137,20 +137,19 @@ const CAP_I32 = TYPED_CAPACITY.get(Int32Array)!;
  *
  * A table rather than a chain of comparisons, because it sits on the path the
  * stated mode exists to shorten: one load, one shift and one test. An index past
- * the end reads `undefined`, so a mode that is not one of the eight is refused
+ * the end reads `undefined`, so a mode that is not one of the seven is refused
  * by the same line.
  */
 const MODE_KINDS: readonly number[] = [
-  /* Values  */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
-  /* Typed   */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
-  /* Longs   */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
-  /* Halves  */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
+  /* Values */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
+  /* Typed  */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
+  /* Longs  */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
+  /* Halves */ (1 << ArrayKind.Unsigned) | (1 << ArrayKind.Signed),
   // §4.4 gives a boolean no width bound, and a zig-zag element has no truth
   // value to normalize, so this one is unsigned-only.
-  /* Bool    */ 1 << ArrayKind.Unsigned,
-  /* F32     */ 1 << ArrayKind.Fp32,
-  /* F32Bits */ 1 << ArrayKind.Fp32,
-  /* F64     */ 1 << ArrayKind.Fp64,
+  /* Bool   */ 1 << ArrayKind.Unsigned,
+  /* F32    */ 1 << ArrayKind.Fp32,
+  /* F64    */ 1 << ArrayKind.Fp64,
 ];
 
 /** Whether `d` is one of the two 64-bit destinations, which fill through halves. */
@@ -197,8 +196,6 @@ const enum BM {
   Halves,
   /** {@link FloatArrayTarget.f32} — values. */
   F32,
-  /** {@link FloatArrayTarget.bits} — the wire words, so an fp32 sNaN survives. */
-  F32Bits,
   /** {@link FloatArrayTarget.f64}. */
   F64,
 }
@@ -346,8 +343,7 @@ export class DecoderState {
   /** Which destination {@link bulk} named; meaningless while it is `null`. */
   private bulkMode: BM = BM.Values;
   /**
-   * The `Uint32Array` over a 64-bit typed destination (see {@link BM.Typed64}),
-   * or over an `f32` destination once it has taken a NaN (see {@link f32StoreWord}).
+   * The `Uint32Array` over a 64-bit typed destination (see {@link BM.Typed64}).
    */
   private bulk64: Uint32Array | null = null;
 
@@ -591,9 +587,7 @@ export class DecoderState {
             if (b0 === FP32_WORD && n - i > 4) {
               const lo = u32le(input, i + 1);
               i += 5;
-              // The bits are what came off the wire, handed over beside the value because
-              // a double cannot carry an fp32 signaling NaN.
-              this.cur.fp32?.(id, fp32FromBits(lo), lo);
+              this.cur.fp32?.(id, fp32FromBits(lo));
               continue;
             }
             if (b0 === FP64_WORD && n - i > 8) {
@@ -692,7 +686,7 @@ export class DecoderState {
           if (this.have < this.need) return;
           this.state = S.Header;
           if (this.fixSub === FixlenSubtype.Fp32) {
-            this.cur.fp32?.(this.id, fp32FromBits(this.fpLo), this.fpLo >>> 0);
+            this.cur.fp32?.(this.id, fp32FromBits(this.fpLo));
           } else {
             this.cur.fp64?.(this.id, fp64FromBits(this.fpLo, this.fpHi));
           }
@@ -993,9 +987,7 @@ export class DecoderState {
         // array drain below reads enough floats from one chunk to amortize it.
         const lo = u32le(input, i);
         if (want === 4) {
-          // The bits are what came off the wire, handed over beside the value because
-          // a double cannot carry an fp32 signaling NaN.
-          this.cur.fp32?.(this.id, fp32FromBits(lo), lo);
+          this.cur.fp32?.(this.id, fp32FromBits(lo));
         } else {
           this.cur.fp64?.(this.id, fp64FromBits(lo, u32le(input, i + 4)));
         }
@@ -1217,8 +1209,6 @@ export class DecoderState {
       (t as BoolArrayTarget).bool.fill(0, from, to);
     } else if (mode === BM.F32) {
       (t as FloatArrayTarget).f32!.fill(0, from, to);
-    } else if (mode === BM.F32Bits) {
-      (t as FloatArrayTarget).bits!.fill(0, from, to);
     } else if (mode === BM.F64) {
       (t as FloatArrayTarget).f64!.fill(0, from, to);
     } else {
@@ -1361,11 +1351,6 @@ export class DecoderState {
       if (d === undefined || d.length < count) this.shortDestination(d, count, "f64");
       return BM.F64;
     }
-    if (stated === BulkMode.F32Bits) {
-      const d = (t as FloatArrayTarget).bits;
-      if (d === undefined || d.length < count) this.shortDestination(d, count, "bits");
-      return BM.F32Bits;
-    }
     throw argumentError(`array ${this.id}: ${String(stated)} is not a BulkMode`);
   }
 
@@ -1400,9 +1385,7 @@ export class DecoderState {
     if (kind === ArrayKind.Fp32 || kind === ArrayKind.Fp64) {
       const f = t as FloatArrayTarget;
       const is32 = kind === ArrayKind.Fp32;
-      // An fp32 array takes values *or* wire words; an fp64 array takes values,
-      // its `Float64Array` already carrying every bit (a payload NaN included).
-      const dest = is32 ? (f.f32 ?? f.bits) : f.f64;
+      const dest = is32 ? f.f32 : f.f64;
       // Every destination counts here, not only the float ones: a target
       // carrying a leftover `bool` beside its `f64` would otherwise be accepted
       // and the `bool` silently left empty — which also SUPPRESSES the refusal
@@ -1411,10 +1394,9 @@ export class DecoderState {
       // look at.
       const named =
         (f.f32 !== undefined ? 1 : 0) +
-        (f.bits !== undefined ? 1 : 0) +
         (f.f64 !== undefined ? 1 : 0) +
         ((t as BoolArrayTarget).bool !== undefined ? 1 : 0);
-      const want = is32 ? "f32 or bits" : "f64";
+      const want = is32 ? "f32" : "f64";
       if (dest === undefined || named !== 1) {
         throw argumentError(
           `array ${this.id}: an ${is32 ? "fp32" : "fp64"} array needs` +
@@ -1427,8 +1409,7 @@ export class DecoderState {
             ` ${dest.length} of ${count} elements`,
         );
       }
-      if (!is32) return BM.F64;
-      return f.bits !== undefined ? BM.F32Bits : BM.F32;
+      return is32 ? BM.F32 : BM.F64;
     }
 
     // The bool destination carries no bound, so it is settled before the four
@@ -1446,7 +1427,6 @@ export class DecoderState {
         other.lo !== undefined ||
         other.hi !== undefined ||
         float.f32 !== undefined ||
-        float.bits !== undefined ||
         float.f64 !== undefined
       ) {
         throw argumentError(`array ${this.id}: an array target needs exactly one destination`);
@@ -2317,31 +2297,17 @@ export class DecoderState {
       const run = Math.min(count - this.arrIndex, ((n - i) / size) | 0);
       let idx = this.arrIndex;
       if (run >= (isFp32 ? FP32_READ_COPY_MIN : FP64_READ_COPY_MIN) && LO === 0) {
-        const out = isFp32 ? (this.bulkMode === BM.F32Bits ? t.bits! : t.f32!) : t.f64!;
-        copyElements(input, i, out, idx, run * size);
+        copyElements(input, i, isFp32 ? t.f32! : t.f64!, idx, run * size);
         idx += run;
         i += run * size;
-      } else if (!isFp32) {
+      } else if (isFp32) {
+        readFp32s(input, i, t.f32!, idx, run);
+        idx += run;
+        i += run * 4;
+      } else {
         readFp64s(input, i, t.f64!, idx, run);
         idx += run;
         i += run * 8;
-      } else if (this.bulkMode === BM.F32Bits) {
-        const out = t.bits!;
-        for (let k = 0; k < run; k++) {
-          out[idx++] = u32le(input, i);
-          i += 4;
-        }
-      } else {
-        const out = t.f32!;
-        const end = idx + run;
-        for (;;) {
-          const got = readFp32s(input, i, out, idx, end - idx);
-          idx += got;
-          i += got * 4;
-          if (idx === end) break;
-          this.f32StoreWord(out, idx++, u32le(input, i));
-          i += 4;
-        }
       }
       this.arrIndex = idx;
     }
@@ -2360,30 +2326,11 @@ export class DecoderState {
     return i;
   }
 
-  /**
-   * Store an fp32 NaN into a `Float32Array` destination by its wire word (§4.6).
-   * Widening a NaN to a double quiets a signaling one (and an engine may purify
-   * the payload of any NaN it reads from a typed array), so a NaN never goes
-   * through a value: it is written through a word view over the destination's own
-   * storage. Every other fp32 survives the double exactly, which is why the view
-   * is built lazily, on the array's first NaN, and never on the common path —
-   * touching `.buffer` moves a small typed array's storage off the heap. It is
-   * kept in {@link bulk64} for the rest of the array, so the count is one per
-   * array however many NaNs the wire carries (§6.6.2).
-   */
-  private f32StoreWord(out: Float32Array, idx: number, word: number): void {
-    let w = this.bulk64;
-    if (w === null) w = this.bulk64 = new Uint32Array(out.buffer, out.byteOffset, out.length);
-    w[idx] = word;
-  }
-
   /** Store one float element that straddled a chunk boundary (see {@link bulkStoreU}). */
   private bulkStoreFp(idx: number, lo: number, hi: number, isFp32: boolean): void {
     const t = this.bulk as FloatArrayTarget;
-    if (!isFp32) t.f64![idx] = fp64FromBits(lo, hi);
-    else if (this.bulkMode === BM.F32Bits) t.bits![idx] = lo >>> 0;
-    else if ((lo & 0x7fffffff) > 0x7f800000) this.f32StoreWord(t.f32!, idx, lo >>> 0);
-    else t.f32![idx] = fp32FromBits(lo);
+    if (isFp32) t.f32![idx] = fp32FromBits(lo);
+    else t.f64![idx] = fp64FromBits(lo, hi);
   }
 
   /**
@@ -2767,7 +2714,7 @@ export class DecoderState {
 
 /**
  * The four little-endian bytes at `i` as one unsigned 32-bit word — the float
- * routes below {@link FP32_READ_COPY_MIN} read their raw bits this way, with no
+ * routes below {@link FP32_READ_COPY_MIN} read their bytes this way, with no
  * handle over the chunk.
  */
 function u32le(b: Uint8Array, i: number): number {

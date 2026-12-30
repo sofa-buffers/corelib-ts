@@ -529,41 +529,12 @@ describe("bulk hand-off: a target this decoder cannot fill is a caller mistake",
 
   it("refuses the wrong float width", () => {
     expectArgument(wFp64, { f32: new Float32Array(3) }, /needs exactly the f64 destination/);
-    expectArgument(wFp32, { f64: new Float64Array(3) }, /needs exactly the f32 or bits/);
-    expectArgument(wFp64, { bits: new Uint32Array(3) }, /needs exactly the f64 destination/);
+    expectArgument(wFp32, { f64: new Float64Array(3) }, /needs exactly the f32 destination/);
     expectArgument(
       wFp64,
       { f32: new Float32Array(3), f64: new Float64Array(3) },
       /needs exactly the f64/,
     );
-  });
-
-  it("refuses an fp32 array given both a value and a bits destination", () => {
-    // They are alternatives, not a pair: one array, one destination.
-    expectArgument(
-      wFp32,
-      { f32: new Float32Array(3), bits: new Uint32Array(3) },
-      /needs exactly the f32 or bits/,
-    );
-  });
-
-  it("takes fp32 wire words, bit-exactly", () => {
-    // The channel a value destination cannot be: a *signaling* NaN read through a
-    // double comes back quiet, so seeing the received bits needs the words.
-    const received = arrayWire(1, [0x7fa00001, 0x3fc00000]); // fp32 sNaN, 1.5
-    const bits = new Uint32Array(2);
-    decode(received, { arrayBulk: () => ({ bits }) });
-    expect([...bits]).toEqual([0x7fa00001, 0x3fc00000]);
-
-    // The value destination keeps it too: a NaN element is stored by its word
-    // (through a view built for that element only), never through a double.
-    const f32 = new Float32Array(2);
-    decode(received, { arrayBulk: () => ({ f32 }) });
-    // Read through a `Uint32Array`, not a little-endian `DataView`: the array's
-    // own buffer is in HOST order, so forcing LE reads it byte-swapped on a
-    // big-endian machine and the assertion would fail there for a reason that has
-    // nothing to do with what it is testing.
-    expect([...new Uint32Array(f32.buffer)]).toEqual([0x7fa00001, 0x3fc00000]);
   });
 
   it("refuses a typed destination shorter than the array", () => {

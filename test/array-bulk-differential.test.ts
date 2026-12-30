@@ -99,11 +99,10 @@ function encode(fields: Field[]): Uint8Array {
 type Decoded = { values: Record<number, unknown[]>; ends: number[]; status: string };
 
 /** The destinations a kind can legally be read into. */
-type Shape = "values" | "longs" | "halves" | "floats" | "bits";
+type Shape = "values" | "longs" | "halves" | "floats";
 
 function shapesFor(kind: ArrayKind): Shape[] {
-  if (kind === ArrayKind.Fp32) return ["floats", "bits"];
-  if (kind === ArrayKind.Fp64) return ["floats"];
+  if (kind === ArrayKind.Fp32 || kind === ArrayKind.Fp64) return ["floats"];
   return ["values", "longs", "halves"];
 }
 
@@ -119,7 +118,6 @@ function readAs(bytes: Uint8Array, shape: Shape, chunk: number): Decoded {
     hi?: Uint32Array;
     f32?: Float32Array;
     f64?: Float64Array;
-    bits?: Uint32Array;
   } | null = null;
 
   const visitor: Visitor = {
@@ -136,10 +134,6 @@ function readAs(bytes: Uint8Array, shape: Shape, chunk: number): Decoded {
         }
         held.f64 = new Float64Array(count);
         return { f64: held.f64 };
-      }
-      if (use === "bits") {
-        held.bits = new Uint32Array(count);
-        return { bits: held.bits };
       }
       if (use === "longs") {
         held.longs = [];
@@ -182,18 +176,10 @@ function normalise(h: {
   hi?: Uint32Array;
   f32?: Float32Array;
   f64?: Float64Array;
-  bits?: Uint32Array;
 }): unknown[] {
   const signed = h.kind === ArrayKind.Signed;
   if (h.f64 !== undefined) return [...h.f64];
-  // fp32 compares as bits either way, so the value and word destinations meet.
-  if (h.f32 !== undefined) {
-    // Host order, via a `Uint32Array` over the same buffer — a little-endian
-    // `DataView` would read these byte-swapped on a big-endian machine and the
-    // shapes would "disagree" for a reason that is this helper's, not theirs.
-    return [...new Uint32Array(h.f32.buffer, h.f32.byteOffset, h.f32.length)];
-  }
-  if (h.bits !== undefined) return [...h.bits];
+  if (h.f32 !== undefined) return [...h.f32];
   if (h.longs !== undefined) return h.longs.map((l) => l.toBigInt(signed));
   if (h.lo !== undefined && h.hi !== undefined) {
     return [...h.lo].map((lo, k) => {
@@ -214,7 +200,7 @@ describe("bulk hand-off: every destination shape agrees with every other", () =>
       const reference = readAs(bytes, "values", bytes.length || 1);
       expect(reference.status, `message ${m}`).toBe("COMPLETE");
 
-      for (const shape of ["values", "longs", "halves", "floats", "bits"] as const) {
+      for (const shape of ["values", "longs", "halves", "floats"] as const) {
         for (const chunk of CHUNKS) {
           const got = readAs(bytes, shape, chunk);
           const where = `message ${m}, shape ${shape}, chunk ${chunk}`;

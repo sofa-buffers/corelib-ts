@@ -101,10 +101,8 @@ export const BulkMode = {
   Bool: 4,
   /** {@link FloatArrayTarget.f32} — fp32 values. */
   F32: 5,
-  /** {@link FloatArrayTarget.bits} — the fp32 wire words, so an sNaN survives. */
-  F32Bits: 6,
   /** {@link FloatArrayTarget.f64} — fp64 values. */
-  F64: 7,
+  F64: 6,
 } as const;
 /** The destination an array target names: one of the {@link BulkMode} values. */
 export type BulkMode = (typeof BulkMode)[keyof typeof BulkMode];
