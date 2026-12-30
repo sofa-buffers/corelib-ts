@@ -470,24 +470,10 @@ describe("an fp32 array written from a Float32Array is bit-exact but for its NaN
     expect([...typed]).toEqual([...plain]);
   });
 
-  it("decodes bit-exactly through `bits` over a Float32Array's own buffer", () => {
-    // `bits` writes the wire WORDS, and a `Uint32Array` over the float array's own
-    // buffer is both — the words land exactly, a signaling NaN's included, and reading
-    // the array gives the values. Written again, the NaNs become canonical.
-    const bytes = arrayWire(1, words);
-
+  it("decodes into a Float32Array and writes the NaNs back as the canonical one", () => {
     const out = new Float32Array(words.length);
-    const view = new Uint32Array(out.buffer);
-    decode(bytes, { arrayBulk: () => ({ bits: view }) });
-    expect([...view]).toEqual(words);
+    decode(arrayWire(1, words), { arrayBulk: () => ({ f32: out }) });
     expect([...wire((os) => os.writeFp32Array(1, out))]).toEqual([...arrayWire(1, written)]);
-  });
-
-  it("...and through the value destination too: a NaN is stored by its word", () => {
-    const bytes = arrayWire(1, [0x7f800001]); // signaling
-    const viaValues = new Float32Array(1);
-    decode(bytes, { arrayBulk: () => ({ f32: viaValues }) });
-    expect(new Uint32Array(viaValues.buffer)[0], "f32 keeps it").toBe(0x7f800001);
   });
 });
 
@@ -524,7 +510,6 @@ describe("two destinations are refused whichever pair they name", () => {
   it("refuses a bool destination beside a float one, on an integer array", () => {
     refuses(intWire, { bool: new Uint8Array(3), f64: new Float64Array(3) });
     refuses(intWire, { bool: new Uint8Array(3), f32: new Float32Array(3) });
-    refuses(intWire, { bool: new Uint8Array(3), bits: new Uint32Array(3) });
   });
 
   it("still refuses the pairs it always refused", () => {

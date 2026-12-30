@@ -170,16 +170,6 @@ describe("a target that states its destination (BulkMode, #214)", () => {
     expect(a).toStrictEqual(FVALS);
     expect(a).toStrictEqual(b);
 
-    const [ra, rb] = both(
-      wire((os) => os.writeFp32Array(1, FVALS)),
-      () => {
-        const bits = new Uint32Array(5);
-        return { target: { mode: BulkMode.F32Bits, bits }, read: () => [...bits] };
-      },
-    );
-    expect(ra[0]).toBe(0x3fc0_0000); // 1.5
-    expect(ra).toStrictEqual(rb);
-
     const [da, db] = both(
       wire((os) => os.writeFp64Array(1, FVALS)),
       () => {
@@ -223,7 +213,6 @@ describe("a target that states its destination (BulkMode, #214)", () => {
         BulkMode.Bool,
         BulkMode.F32,
         BulkMode.F64,
-        BulkMode.F32Bits,
       ]) {
         expect(() => decode(bytes, handing({ mode, ...U16 } as ArrayTarget)), String(mode)).toThrow(
           argument,
@@ -254,7 +243,7 @@ describe("a target that states its destination (BulkMode, #214)", () => {
           { mode: BulkMode.Halves, lo: new Uint32Array(5), hi: new Uint32Array(5), ...U64 },
         ],
         ["F32 on an fp64 array", fp64, { mode: BulkMode.F32, f32: new Float32Array(5) }],
-        ["F32Bits on an fp64 array", fp64, { mode: BulkMode.F32Bits, bits: new Uint32Array(5) }],
+        ["F32 on an fp64 array", fp64, { mode: BulkMode.F32, f32: new Float32Array(5) }],
         ["F64 on an fp32 array", fp32, { mode: BulkMode.F64, f64: new Float64Array(5) }],
         // §4.4 gives a boolean no width bound and a zig-zag element no truth
         // value, so `bool` is an unsigned array's destination only — which the

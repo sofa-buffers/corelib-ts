@@ -8,16 +8,15 @@ import { HI, LO } from "../varint/bits64.js";
 /**
  * Copy `bytes` wire bytes at `input[i]` over the elements of `out` from index `idx` on.
  *
- * Only for a little-endian host, where the wire bytes are the elements as they are. No
- * element becomes a `number` on the way, so a `NaN` keeps its bits. The two views are
- * language-forced handles of CORELIB_PLAN §6.6.2: they address the caller's chunk and
- * the caller's destination, and live for this call only. The caller has checked that
- * the bytes are there and that `out` holds them.
+ * Only for a little-endian host, where the wire bytes are the elements as they are. The
+ * two views are language-forced handles of CORELIB_PLAN §6.6.2: they address the
+ * caller's chunk and the caller's destination, and live for this call only. The caller
+ * has checked that the bytes are there and that `out` holds them.
  */
 export function copyElements(
   input: Uint8Array,
   i: number,
-  out: Float32Array | Float64Array | Uint32Array,
+  out: Float32Array | Float64Array,
   idx: number,
   bytes: number,
 ): void {
@@ -66,26 +65,19 @@ export function readFp64s(
   }
 }
 
-/**
- * Read up to `run` fp32 elements at `input[i]` into `out` from index `idx` on, and
- * stop in front of the first `NaN`; returns how many were read. A `NaN` would not keep
- * its bits on the way through a `number`, so the caller stores it by its word.
- */
+/** Read `run` fp32 elements at `input[i]` into `out` from index `idx` on. */
 export function readFp32s(
   input: Uint8Array,
   i: number,
   out: Float32Array,
   idx: number,
   run: number,
-): number {
+): void {
   const words = BATCH_U32;
   const values = BATCH_F32;
-  for (let k = 0; k < run; k++) {
-    const w = input[i]! | (input[i + 1]! << 8) | (input[i + 2]! << 16) | (input[i + 3]! << 24);
-    if ((w & 0x7fffffff) > 0x7f800000) return k;
-    words[0] = w;
-    out[idx + k] = values[0]!;
+  for (const end = idx + run; idx < end; idx++) {
+    words[0] = input[i]! | (input[i + 1]! << 8) | (input[i + 2]! << 16) | (input[i + 3]! << 24);
+    out[idx] = values[0]!;
     i += 4;
   }
-  return run;
 }

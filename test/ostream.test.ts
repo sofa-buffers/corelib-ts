@@ -503,7 +503,6 @@ describe("OStream lazy sequence framing", () => {
         (os) => os.writeSignedArrayLong(0, [-1, -2, -3, -4, -5].map(Long.fromNumber)),
       ],
       ["fp32Array", (os) => os.writeFp32Array(0, [1.5, 2.5, 3.5, 4.5, 5.5])],
-      ["fp32ArrayRaw", (os) => os.writeFp32ArrayRaw(0, new Uint8Array(20))],
       ["fp64Array", (os) => os.writeFp64Array(0, [1.5, 2.5, 3.5, 4.5, 5.5])],
     ];
 

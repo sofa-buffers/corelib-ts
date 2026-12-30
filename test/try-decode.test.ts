@@ -60,7 +60,7 @@ function logger(log: string[]): Visitor {
   return {
     unsigned: (id, value) => void log.push(`u ${id}=${value}`),
     signed: (id, value) => void log.push(`s ${id}=${value}`),
-    fp32: (id, value, bits) => void log.push(`f32 ${id}=${value} ${bits >>> 0}`),
+    fp32: (id, value) => void log.push(`f32 ${id}=${value}`),
     fp64: (id, value) => void log.push(`f64 ${id}=${value}`),
     string: (id, total, offset, src, start, end) =>
       void log.push(`str ${id} ${total} ${offset} ${decodeUtf8(src, start, end)}`),

@@ -6,7 +6,7 @@
  *
  * The shared vectors carry no `NaN`, so this file is the whole proof. A JS `number`
  * cannot be trusted to hold the bits of a chosen `NaN` — the engine may change them on
- * any load or store — so the patterns enter as integer words: through the raw writers,
+ * any load or store — so the patterns enter as integer words: through `writeFixlen`,
  * through a typed array's own storage, and through hand-built wire bytes.
  */
 
@@ -17,7 +17,6 @@ import {
   IStream,
   OStream,
   decode,
-  fp32RawBytes,
   growingOStream,
   jsKernel,
   setKernel,
@@ -27,7 +26,6 @@ import {
 import { FLOAT_VIEW_COST, FP32_HANDLE_MIN, FP64_HANDLE_MIN } from "../src/constants.js";
 import { arrayWire, floatsOf, payloadOf, scalarWire, type FloatBits } from "./helpers/float-wire.js";
 import { bytesToHex } from "./helpers/hex.js";
-import { TranscodeVisitor } from "./helpers/recording-visitor.js";
 
 const CANONICAL32 = 0x7fc00000;
 const CANONICAL64 = 0x7ff8000000000000n;
@@ -120,10 +118,7 @@ const BUFFERS: [string, (write: (os: OStream) => void) => string][] = [
 /** Every entry point that puts one fp32 on the wire. */
 const SCALAR32: [string, (os: OStream, id: number, bits: number) => void][] = [
   ["writeFp32", (os, id, b) => os.writeFp32(id, floatsOf([b])[0]!)],
-  ["writeFp32Bits", (os, id, b) => os.writeFp32Bits(id, b)],
-  ["writeFp32Bits, signed word", (os, id, b) => os.writeFp32Bits(id, b | 0)],
   ["writeFixlen", (os, id, b) => os.writeFixlen(id, Uint8Array.from(payloadOf(b)), FixlenSubtype.Fp32)],
-  ["writeFixlen of fp32RawBytes", (os, id, b) => os.writeFixlen(id, fp32RawBytes(b), FixlenSubtype.Fp32)],
 ];
 const SCALAR64: [string, (os: OStream, id: number, bits: bigint) => void][] = [
   ["writeFp64", (os, id, b) => os.writeFp64(id, floatsOf([b])[0]!)],
@@ -137,9 +132,6 @@ const ARRAY32: [string, (os: OStream, id: number, bits: number[]) => void][] = [
     os.writeFp32Array(id, floatsOf([1, ...b, 1]).subarray(1, b.length + 1))],
   ["writeFp32Array of a number[]", (os, id, b) => os.writeFp32Array(id, [...floatsOf(b)])],
   ["writeFp32Array of a Float64Array", (os, id, b) => os.writeFp32Array(id, new Float64Array(floatsOf(b)))],
-  ["writeFp32ArrayRaw", (os, id, b) => os.writeFp32ArrayRaw(id, Uint8Array.from(payloadOf(...b)))],
-  ["writeFp32ArrayRaw, unaligned", (os, id, b) =>
-    os.writeFp32ArrayRaw(id, Uint8Array.from([0xff, ...payloadOf(...b)]).subarray(1))],
 ];
 const ARRAY64: [string, (os: OStream, id: number, bits: bigint[]) => void][] = [
   ["writeFp64Array of a Float64Array", (os, id, b) => os.writeFp64Array(id, floatsOf(b))],
@@ -261,7 +253,7 @@ describe("a source inside the output buffer's own memory (§4.8)", () => {
   function encodeInPlace(
     bits: readonly FloatBits[],
     write: (os: OStream, source: Uint8Array) => void,
-    width: 1 | 4 | 8,
+    width: 4 | 8,
     warm: boolean,
   ): string {
     const memory = new Uint8Array(1 << 12);
@@ -274,9 +266,8 @@ describe("a source inside the output buffer's own memory (§4.8)", () => {
     write(os, memory.subarray(START, START + payload.length));
     return bytesToHex(os.bytes());
   }
-  const IN_PLACE32: [string, (os: OStream, s: Uint8Array) => void, 1 | 4][] = [
+  const IN_PLACE32: [string, (os: OStream, s: Uint8Array) => void, 4][] = [
     ["writeFp32Array", (os, s) => os.writeFp32Array(1, new Float32Array(s.buffer, s.byteOffset, s.length / 4)), 4],
-    ["writeFp32ArrayRaw", (os, s) => os.writeFp32ArrayRaw(1, s), 1],
   ];
 
   for (const warm of [false, true]) for (const [name, write, width] of IN_PLACE32) {
@@ -418,13 +409,6 @@ describe("every NaN pattern decodes to a NaN and re-encodes canonically (§6.5)"
     return bytesToHex(os.bytes());
   }
 
-  /** Re-encode through the raw words and the raw writers. */
-  function transcode(wire: Uint8Array, drive: (b: Uint8Array, v: Visitor) => void): string {
-    const os = growingOStream();
-    drive(wire, new TranscodeVisitor(os));
-    return bytesToHex(os.bytes());
-  }
-
   for (const [name, drive] of DRIVERS) {
     for (const [what, bits] of [...NAN32, ...NAN64] as [string, FloatBits][]) {
       const width = typeof bits === "number" ? "fp32" : "fp64";
@@ -434,10 +418,8 @@ describe("every NaN pattern decodes to a NaN and re-encodes canonically (§6.5)"
         const array = arrayWire(6, [bits, ...exact, bits]);
         const wantScalar = bytesToHex(scalarWire(5, canonical(bits)));
         const wantArray = bytesToHex(arrayWire(6, [canonical(bits), ...exact, canonical(bits)]));
-        for (const again of [reencode, transcode]) {
-          expect(again(scalar, drive)).toBe(wantScalar);
-          expect(again(array, drive)).toBe(wantArray);
-        }
+        expect(reencode(scalar, drive)).toBe(wantScalar);
+        expect(reencode(array, drive)).toBe(wantArray);
       });
     }
   }

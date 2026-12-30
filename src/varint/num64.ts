@@ -374,36 +374,6 @@ export function fp32FromBits(bits: number): number {
   return SCRATCH_F32[0]!;
 }
 
-/**
- * A fresh 4-byte companion holding one fp32 word's wire image: the four
- * little-endian bytes of its 32-bit word, byte `k` in bits `8*k`.
- *
- * Generated-layer support, not a codec path: a generated message may keep the four
- * raw wire bytes of an `fp32` `NaN` beside the value, because the `number` a JS host
- * stores it in does not hold the payload bits. The bytes returned here are the ones
- * received. Writing them through `OStream.writeFixlen` still puts the canonical `NaN`
- * on the wire (CORELIB_PLAN §4.6), so re-encoding does not need them. What the decoder
- * hands over is the 32-bit *word*, because a number costs nothing to pass where
- * the byte view it replaced was an allocation per value and a borrowed slice
- * §6.7 forbids; turning that word back into bytes is this function, and it is the
- * same four shifts for every schema (ARCHITECTURE §8).
- *
- * One function and not two. An `into(out, off, bits)` flavour beside it would be
- * the natural companion — it is what the fp32 *array* path would want — but that
- * path was retired before this one moved here (§6.7 killed the view), so the
- * whole family builds this companion per `NaN` scalar and nothing else calls it.
- * Public API with no consumer drifts, so there is exactly one entry point and it
- * allocates: the allocation is per `NaN`, not per field.
- */
-export function fp32RawBytes(bits: number): Uint8Array {
-  const out = new Uint8Array(4);
-  out[0] = bits & 0xff;
-  out[1] = (bits >>> 8) & 0xff;
-  out[2] = (bits >>> 16) & 0xff;
-  out[3] = (bits >>> 24) & 0xff;
-  return out;
-}
-
 /** Reinterpret the 8 little-endian wire bytes of an fp64, packed into two words. */
 export function fp64FromBits(lo: number, hi: number): number {
   // The two halves go to the host's own half order (`LO`/`HI`, probed once).

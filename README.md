@@ -139,9 +139,8 @@ A float keeps its exact bits on the wire, `-0`, the infinities and subnormals
 included, with one exception: **every `NaN` is written as the one canonical `NaN`**
 (§4.6), `0x7FC00000` for an `fp32` and `0x7FF8000000000000` for an `fp64`. That
 holds for scalars and array elements and for every writer that can take a float,
-the raw ones (`writeFp32Bits`, `writeFp32ArrayRaw`, `writeFixlen`) included; an
-installed `Kernel` carries the same obligation. The decoder accepts every `NaN`
-pattern.
+`writeFixlen` included; an installed `Kernel` carries the same obligation. The
+decoder accepts every `NaN` pattern.
 
 `writeString(id, text, maxlen)` takes an optional bound in UTF-8 bytes — a
 generated encoder passes its schema's `maxlen`, the codec holds none. A string
@@ -272,7 +271,7 @@ subtype and a declared length on `fixlenBegin`, a declared element count on
 An array's **elements** arrive through `arrayBulk(id, kind, count)`, and only
 there: return the destination they should be written into — a `number[]`, an
 exact-width typed array (`Uint16Array`, `Int32Array`, …), a `Long[]`, a pair of
-`Uint32Array` halves, a `Float32Array` / `Float64Array`, or the raw `fp32` words —
+`Uint32Array` halves, or a `Float32Array` / `Float64Array` —
 together with the schema's element bound as `min`/`max` 32-bit halves, and the
 decoder fills it directly. Return `null` (or declare no `arrayBulk`) and the
 elements are walked over without being decoded at all. There is no callback per
@@ -670,7 +669,6 @@ Who owns the bytes:
   | `subarray` of the caller's payload | `OStream.writeRaw`, as `set`'s source | one per copied piece, only when the payload does not fit the buffer |
   | `Uint32Array` over a **64-bit destination** | `IStream`, an array handed a `BigUint64Array` / `BigInt64Array` | one per array |
   | `Uint32Array` over a **64-bit source** | `Kernel`, `writeUnsignedArray` / `writeSignedArray` from one | one per bulk call |
-  | `Float32Array` over a **raw `fp32` payload** | `OStream`, `writeFp32ArrayRaw` | one per call, from 17 elements up, when the payload is 4-byte aligned; when it holds a `NaN`, the copy then takes the handles of a float source |
   | `Uint32Array` over an **`fp32` source** | `OStream`, `writeFp32Array` from a `Float32Array` that does not fit the buffer | one per call, however many flushes it spans |
 
   Each addresses storage **you** supplied, each is sized by that storage and never by
@@ -705,7 +703,7 @@ Who owns the bytes:
 - **The static helper layer allocates, on your behalf.** `PayloadAcc`,
   `ElementSeq`, `FramedSeq`, `StringSeq`, `BlobSeq`, `decodeUtf8`, `elementsEqual`,
   `longElementsEqual`, `floatArrayBitsEqual`, `fp32ArrayBitsEqual`,
-  `fp64ArrayBitsEqual`, `fp32RawBytes`, `VisitorCache` and the `reuseU8` …
+  `fp64ArrayBitsEqual`, `VisitorCache` and the `reuseU8` …
   `reuseFp64` family are the generated layer's
   code shipped here for reuse (ARCHITECTURE §8), not part of the codec: the codec
   never calls them, and they allocate the values they build.
@@ -742,9 +740,7 @@ Who owns the bytes:
   (same bits, so `-0` differs from `+0` and an identical `NaN` equals itself);
   `fp32ArrayBitsEqual` and `fp64ArrayBitsEqual` are the same compare for a
   `Float32Array` and a `Float64Array` pair, one function per container so the loop
-  stays monomorphic (what generated code calls); `fp32RawBytes` turns the
-  32-bit word `Visitor.fp32` hands over back into the four received wire bytes, which
-  a generated message may keep beside an `fp32` `NaN`.
+  stays monomorphic (what generated code calls).
 
 - **Decoding into a destination that already holds a message overwrites that
   message's storage.** Each of the four collectors takes a `reuse()` before its

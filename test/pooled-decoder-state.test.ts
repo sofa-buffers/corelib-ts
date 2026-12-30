@@ -62,15 +62,15 @@ function capped(caps: { array?: number; fixlen?: number }): Visitor {
  */
 function holding(): Visitor {
   let values: (number | bigint)[] = [];
-  let bits = new Uint32Array(0);
+  let f32 = new Float32Array(0);
   return {
     arrayBegin: (_id, kind: ArrayKind, count) => {
-      if (kind === ArrayKind.Fp32) bits = new Uint32Array(count);
+      if (kind === ArrayKind.Fp32) f32 = new Float32Array(count);
       else values = [];
     },
     arrayBulk: (_id, kind) =>
       kind === ArrayKind.Fp32
-        ? { bits }
+        ? { f32 }
         : { values, minLo: 0, minHi: 0, maxLo: 0xffffffff, maxHi: 0xffffffff },
   };
 }
@@ -97,11 +97,11 @@ const REFERENCE = reference();
 /** Everything the reference message decodes to, as one comparable log. */
 function transcript(bytes: Uint8Array): string[] {
   const log: string[] = [];
-  let elems: (number | bigint)[] | Uint32Array = [];
+  let elems: (number | bigint)[] | Float32Array = [];
   const v: Visitor = {
     unsigned: (id, value, lo, hi) => void log.push(`u ${id}=${value} ${lo}/${hi}`),
     signed: (id, value, lo, hi) => void log.push(`s ${id}=${value} ${lo}/${hi}`),
-    fp32: (id, value, bits) => void log.push(`f32 ${id}=${value} ${bits >>> 0}`),
+    fp32: (id, value) => void log.push(`f32 ${id}=${value}`),
     fp64: (id, value) => void log.push(`f64 ${id}=${value}`),
     fixlenBegin: (id, subtype, total) => void log.push(`fb ${id} ${subtype} ${total}`),
     string: (id, total, offset, src, start, end) =>
@@ -110,13 +110,12 @@ function transcript(bytes: Uint8Array): string[] {
       void log.push(`blob ${id} ${total} ${offset} ${[...src.subarray(start, end)].join(",")}`),
     arrayBegin: (id, kind: ArrayKind, count) => {
       log.push(`ab ${id} ${kind} ${count}`);
-      elems = kind === ArrayKind.Fp32 ? new Uint32Array(count) : [];
+      elems = kind === ArrayKind.Fp32 ? new Float32Array(count) : [];
     },
-    // Elements arrive through the hand-off; `fp32` takes the wire words, so the
-    // log stays bit-exact for a value a double cannot carry.
+    // Elements arrive through the hand-off.
     arrayBulk: (_id, kind) =>
       kind === ArrayKind.Fp32
-        ? { bits: elems as Uint32Array }
+        ? { f32: elems as Float32Array }
         : { values: elems as (number | bigint)[], ...{ minLo: 0, minHi: 0, maxLo: 0xffffffff, maxHi: 0xffffffff } },
     arrayEnd: (id) => void log.push(`ae ${id} [${Array.from(elems as Iterable<unknown>).join(",")}]`),
     sequenceBegin: (id, depth) => void log.push(`sb ${id}@${depth}`),

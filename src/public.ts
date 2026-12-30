@@ -60,7 +60,6 @@ export {
 } from "./decode/reuse.js";
 export { elementsEqual, longElementsEqual } from "./encode/equal.js";
 export { floatArrayBitsEqual, fp32ArrayBitsEqual, fp64ArrayBitsEqual } from "./encode/float-bits-equal.js";
-export { fp32RawBytes } from "./varint/num64.js";
 
 export { getKernel, setKernel } from "./backend/kernel.js";
 export type { Kernel } from "./backend/kernel.js";

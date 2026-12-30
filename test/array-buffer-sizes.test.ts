@@ -50,7 +50,6 @@ const writers: { name: string; write: (os: OStream) => void }[] = [
   { name: "signed Long[]", write: (os) => os.writeSignedArrayLong(4, [Long.fromBigInt(-(2n ** 63n)), Long.fromBigInt(7n)]) },
   { name: "fp32, number[]", write: (os) => os.writeFp32Array(5, [1.5, -2.5, 3e38]) },
   { name: "fp32, Float32Array", write: (os) => os.writeFp32Array(5, Float32Array.from([1.5, -2.5])) },
-  { name: "fp32, raw payload", write: (os) => os.writeFp32ArrayRaw(5, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])) },
   { name: "fp64, number[]", write: (os) => os.writeFp64Array(6, [1.5, -2.5, 1e300]) },
   { name: "fp64, Float64Array", write: (os) => os.writeFp64Array(6, Float64Array.from([1.5, -2.5])) },
 ];

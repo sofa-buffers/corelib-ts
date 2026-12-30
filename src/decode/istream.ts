@@ -286,30 +286,18 @@ export interface IntegerArrayTarget {
  * There is no bound here: §4.6 gives a float no schema interval to violate, so
  * there is nothing to compare and nothing for the caller to state.
  *
- * An `fp32` array chooses between the two: {@link f32} takes values, {@link bits}
- * takes the wire words. Only a `NaN` tells them apart: reading an `fp32` through a
- * double quiets a *signaling* NaN (`0x7fa00001` comes back `0x7fe00001`), so a
- * reader that wants to see the received bits takes {@link bits}. Neither choice
- * changes a re-encode: the encoder writes every `NaN` as the canonical one (§4.6).
+ * A `NaN` element arrives as a `NaN`; which one has no meaning (§4.6).
  */
 export interface FloatArrayTarget {
   /**
-   * Which destination this target sets — {@link BulkMode.F32}, {@link BulkMode.F32Bits} or
-   * {@link BulkMode.F64} — stated so the decoder does
-   * not work it out again for every array of every message. **Optional, and an
-   * assertion when present**: see {@link ArrayTarget} and {@link BulkMode} for
-   * what it asserts and what it gives up.
+   * Which destination this target sets — {@link BulkMode.F32} or {@link BulkMode.F64} —
+   * stated so the decoder does not work it out again for every array of every
+   * message. **Optional, and an assertion when present**: see {@link ArrayTarget} and
+   * {@link BulkMode} for what it asserts and what it gives up.
    */
   mode?: BulkMode;
   /** Value destination for an `ArrayKind.Fp32` array. */
   f32?: Float32Array;
-  /**
-   * Bit destination for an `ArrayKind.Fp32` array: each element as its 4 wire
-   * bytes in one little-endian 32-bit word — the same number `OStream.writeFp32Bits`
-   * takes. Written back, every payload reproduces the wire exactly except a `NaN`,
-   * which the encoder writes as the canonical one (§4.6).
-   */
-  bits?: Uint32Array;
   /** Destination for an `ArrayKind.Fp64` array. */
   f64?: Float64Array;
 }
@@ -382,18 +370,10 @@ export interface Visitor {
    */
   signed?(id: number, value: number | bigint, lo: number, hi: number): void;
   /**
-   * An IEEE-754 32-bit float field.
-   *
-   * `value` is a JS `number` — a 64-bit double — and widening a *signaling* NaN
-   * into a double quiets it (sets the is-quiet bit), so `value` cannot represent
-   * an fp32 sNaN faithfully. `bits` is the exact 4 wire bytes as one little-endian
-   * 32-bit word, for a consumer that wants to see them. Re-encoding does not need
-   * them: the encoder writes every `NaN` as the canonical one (§4.6). `bits` is always
-   * present — a number costs nothing to pass and needs no opt-in flag, where the
-   * byte view it replaces was an allocation per value and a borrowed slice §6.7
-   * forbids.
+   * An IEEE-754 32-bit float field. Every `NaN` on the wire arrives as a `NaN`; its
+   * sign and payload have no meaning (§4.6) and are not preserved.
    */
-  fp32?(id: number, value: number, bits: number): void;
+  fp32?(id: number, value: number): void;
   /** An IEEE-754 64-bit double field. `value` is exact — a double is 64 bits wide. */
   fp64?(id: number, value: number): void;
   /**

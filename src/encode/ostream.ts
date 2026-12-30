@@ -41,7 +41,6 @@ import {
   FIXLEN_MAX,
   FLOAT_VIEW_COST,
   FLOAT_VIEW_MAX,
-  FP32_COPY_MIN,
   FixlenSubtype,
   ID_MAX,
   MAX_DEPTH,
@@ -69,18 +68,15 @@ import {
 import {
   FP32_NAN,
   FP64_NAN_HI,
-  copyFloats,
   fp32Bits,
   fp64BitsHi,
   fp64BitsLo,
-  firstNaN,
   isFp32NaN,
   isFp64NaN,
   packFp32,
   packFp32Bits,
   packFp64,
   packFp64Bits,
-  patchFp32NaNs,
   toBigInt,
 } from "../varint/num64.js";
 import { encodeZigzagVarintLoHi } from "../varint/zigzag.js";
@@ -107,38 +103,6 @@ function stringLengthError(len: number, maxlen: number): Error {
 /** Four little-endian bytes of `data` at `i`, as one 32-bit word. */
 function wordAt(data: Uint8Array, i: number): number {
   return data[i]! | (data[i + 1]! << 8) | (data[i + 2]! << 16) | (data[i + 3]! << 24);
-}
-
-/**
- * True when a raw fp32 array payload may hold a `NaN`; never false when it does.
- * Looks at the top byte of each element only: seven exponent bits set means a `NaN`,
- * an infinity or a value of `2^127` and up, and the caller tells them apart.
- */
-function mayHoldFp32NaN(payload: Uint8Array): boolean {
-  const n = payload.length;
-  if (n >= 64) return mayHoldFp32NaNLong(payload);
-  for (let i = 3; i < n; i += 4) if ((payload[i]! & 0x7f) === 0x7f) return true;
-  return false;
-}
-
-/**
- * {@link mayHoldFp32NaN} for a long payload: four elements per step and no early
- * exit, 13.1 Ir per element where the loop above needs 22.0 (Callgrind, Node 24).
- * Adding 1 carries seven set exponent bits into bit 7.
- */
-function mayHoldFp32NaNLong(payload: Uint8Array): boolean {
-  const n = payload.length;
-  let top = 0;
-  let i = 3;
-  for (; i < n - 12; i += 16) {
-    top |=
-      ((payload[i]! & 0x7f) + 1) |
-      ((payload[i + 4]! & 0x7f) + 1) |
-      ((payload[i + 8]! & 0x7f) + 1) |
-      ((payload[i + 12]! & 0x7f) + 1);
-  }
-  for (; i < n; i += 4) top |= (payload[i]! & 0x7f) + 1;
-  return (top & 0x80) !== 0;
 }
 
 /**
@@ -505,20 +469,6 @@ export class OStream implements ByteSink {
     this.putFp32(value);
   }
 
-  /**
-   * Write an fp32 field from its raw wire bits — the 4 little-endian payload
-   * bytes as one 32-bit word, which is exactly what {@link Visitor.fp32} delivers
-   * as `bits`.
-   *
-   * The bits go out as they are, except those of a `NaN`: every `NaN` is written as
-   * the canonical one, so this gives the same bytes as {@link writeFp32} of the
-   * value the bits stand for.
-   */
-  writeFp32Bits(id: number, bits: number): void {
-    this.fixlenHead(id, 4, FixlenSubtype.Fp32);
-    this.putFp32Bits(bits >>> 0);
-  }
-
   /** Write an IEEE-754 64-bit double field; any `NaN` as the canonical one, see {@link writeFp32}. */
   writeFp64(id: number, value: number): void {
     this.fixlenHead(id, 8, FixlenSubtype.Fp64);
@@ -803,34 +753,6 @@ export class OStream implements ByteSink {
     } else {
       for (let i = 0; i < values.length; i++) this.putFp32(values[i]!);
     }
-  }
-
-  /**
-   * Write an fp32 array from its raw little-endian element payload. The bytes are
-   * copied as they are, except that every `NaN` goes out as the canonical one (see
-   * {@link writeFp32}).
-   * `payload.length` must be a multiple of 4; the element count is
-   * `payload.length / 4`.
-   */
-  writeFp32ArrayRaw(id: number, payload: Uint8Array): void {
-    if ((payload.length & 3) !== 0) {
-      throw argumentError(
-        `fp32 array payload length ${payload.length} is not a multiple of 4`,
-      );
-    }
-    this.arrayHead(id, WireType.ArrayFixlen, payload.length >> 2);
-    this.putVarintNum(4 * 8 + FixlenSubtype.Fp32);
-    if (LO === 0 && (payload.byteOffset & 3) === 0 && payload.length >= FP32_COPY_MIN * 4) {
-      // Aligned bytes of a little-endian host are the elements, and those take less than
-      // the bytes to search.
-      const values = new Float32Array(payload.buffer, payload.byteOffset, payload.length >> 2);
-      const first = firstNaN(values);
-      if (first < 0) this.writeRaw(payload);
-      else if (this.reserveBulk(payload.length)) {
-        this.pos = copyFloats(values, first, this.buf, this.pos);
-      } else this.putFp32Words(values);
-    } else if (mayHoldFp32NaN(payload)) this.writeFp32RawChecked(payload);
-    else this.writeRaw(payload);
   }
 
   /** Write an array of IEEE-754 64-bit doubles; any `NaN` as the canonical one, see {@link writeFp32}. */
@@ -1119,7 +1041,7 @@ export class OStream implements ByteSink {
 
   /**
    * Write the 4 little-endian bytes of an fp32 held as a 32-bit word (§4.6), any
-   * `NaN` as the canonical one — the path the raw-bits writers take, and the tail of
+   * `NaN` as the canonical one: the payload of {@link writeFixlen}, and the tail of
    * {@link OStream.putFp32Slow}.
    */
   private putFp32Bits(bits: number): void {
@@ -1188,22 +1110,6 @@ export class OStream implements ByteSink {
       }
       this.pos = p;
     }
-  }
-
-  /**
-   * The payload of {@link writeFp32ArrayRaw} when it may hold a `NaN`: a block copy
-   * with every `NaN` overwritten after it, or element by element when the payload does
-   * not fit the buffer. A method of its own, because in the caller's body it cost a
-   * short array without a `NaN` 43%.
-   */
-  private writeFp32RawChecked(payload: Uint8Array): void {
-    const n = payload.length;
-    if (!this.reserveBulk(n)) {
-      for (let i = 0; i < n; i += 4) this.putFp32Bits(wordAt(payload, i));
-      return;
-    }
-    this.buf.set(payload, this.pos);
-    this.pos = patchFp32NaNs(this.buf, this.pos, this.pos + n);
   }
 
   /** Write the 8 little-endian bytes of an fp64 (§4.6) — see {@link putFp32}. */

@@ -76,7 +76,6 @@ const CASES: Array<[string, (os: OStream) => void]> = [
     os.writeFp32Array(9, f);
   }],
   ["an fp64 array", (os) => os.writeFp64Array(10, [1.5, -2.5, 3.5])],
-  ["a raw fp32 array", (os) => os.writeFp32ArrayRaw(11, new Uint8Array(12).fill(0xa5))],
   ["nested sequences", (os) => {
     os.writeSequenceBeginLazy(12);
     os.writeFp64(1, -0.125);
