@@ -31,9 +31,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Enable Corepack for yarn/pnpm and install common global TypeScript tooling
-RUN corepack enable \
-    && npm install -g \
+# Common global TypeScript tooling
+RUN npm install -g \
        typescript \
        ts-node \
        tsx \
