@@ -39,28 +39,17 @@ class Point {
     return _decodeIntoPoint(bytes, new Point());
   }
 
-  /** The streaming half: a reader bound to the corelib's resumable IStream. */
   static decoder(): PointDecoder {
     return new PointDecoder();
   }
 }
 
-// The decode-into step sits beside the class, not on it: CORELIB_PLAN §6.1.1
-// closes the generated object's surface to encode / decode / try_decode /
-// serialize / deserialize / decoder, and `decode_from` / `decode_into` are two of
-// the spellings it names as forbidden. It stays module-private — reachable from
-// the sibling classes that decode into one another, and from nowhere else.
-
-// Decodes into `o`, so a re-opened sequence continues the scope an earlier
-// opening populated (MESSAGE_SPEC §7.4).
 function _decodeIntoPoint(bytes: Uint8Array, o: Point): Point {
   decode(bytes, new PointVisitor(o));
   return o;
 }
 
-// generated alongside it: the visitor that fills a Point — the library's only
-// decode surface (§5.3.1), one callback per wire type instead of one `case` per id.
-// A visitor *is* the decode-into step: it writes into the object it was handed.
+// fills a Point from the decoded fields
 class PointVisitor implements Visitor {
   private readonly out: Point;
   constructor(out: Point) { this.out = out; }
@@ -68,20 +57,15 @@ class PointVisitor implements Visitor {
   signed(id: number, v: number | bigint): void {
     if (id === 1) this.out.x = Number(v);
     else if (id === 2) this.out.y = Number(v);
-    // no branch for an unknown id — or for a field whose wire type is not
-    // `signed` — so it is skipped and the decode stays COMPLETE (§7.3)
+    // other fields are skipped
   }
 }
 
-// ...and the handle Point.decoder() returns: an IStream plus its destination
+// returned by Point.decoder()
 class PointDecoder {
   readonly message = new Point();
   private readonly is = new IStream(new PointVisitor(this.message));
 
-  // The one place the answer is: what feed() returns, or what it throws. A
-  // status() accessor here would be a second way to learn the same fact, which
-  // is the second way it can be learned wrong — so the generated handle does not
-  // grow one either.
   feed(chunk: Uint8Array): FeedStatus { return this.is.feed(chunk); }
 }
 
@@ -92,22 +76,17 @@ const os = growingOStream(); p.serialize(os);
 const wire = os.bytes().slice();
 const got = Point.decode(wire);            // got.x === 3, got.y === 4
 
-// streaming out: the same serialize(), over a 4-byte buffer with a sink. The sink
-// is handed the installed buffer and the region's bounds — never memory from
-// anywhere else — so it copies out what it wants to keep.
+// streaming out: through a 4-byte buffer with a sink
 const parts: Uint8Array[] = [];
 const sink: FlushSink = (buf, start, end) => { parts.push(buf.slice(start, end)); };
 const so = new OStream(new Uint8Array(4), 0, sink);
 p.serialize(so); so.flush();               // the same bytes, in pieces
 
-// streaming in: feed those pieces — or any other chunking — to the decoder
+// streaming in: chunks of any size
 const dec = Point.decoder();
-let st: FeedStatus = DecodeStatus.Complete;     // zero bytes end on a boundary
+let st: FeedStatus = DecodeStatus.Complete;
 for (const part of parts) st = dec.feed(part);
 
-// COMPLETE says the bytes so far ended on a field boundary, not that the
-// message is over — the caller's framing decides that, and a still-INCOMPLETE
-// status once the input really has ended is truncation (§5.2.4).
 const streamed = st === DecodeStatus.Complete ? dec.message : null;
 
 export { Point, PointDecoder, PointVisitor, wire, got, parts, st, streamed };
