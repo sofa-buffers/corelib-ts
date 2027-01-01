@@ -504,6 +504,29 @@ export class OStream implements ByteSink {
     // surrogate handling; this only short-circuits the case where both of them
     // would reduce to exactly this loop.
     const n = text.length;
+    // A short ASCII string with its whole field in hand: checked first, then head and
+    // payload are stored through one buffer reference and the cursor moves once. Held-back
+    // sequence headers and wider ids take the general route below.
+    if (n < 256 && n <= maxlen && this.nPending === 0 && id >>> 0 === id && id < 16) {
+      const buf = this.buf;
+      let p = this.pos;
+      if (buf.length - p >= n + 3) {
+        let bits = 0;
+        for (let k = 0; k < n; k++) bits |= text.charCodeAt(k);
+        if (bits < 0x80) {
+          buf[p++] = id * 8 + WireType.Fixlen;
+          const word = n * 8 + FixlenSubtype.String;
+          if (word < 0x80) buf[p++] = word;
+          else {
+            buf[p++] = (word & 0x7f) | 0x80;
+            buf[p++] = word >>> 7;
+          }
+          for (let k = 0; k < n; k++) buf[p + k] = text.charCodeAt(k);
+          this.pos = p + n;
+          return;
+        }
+      }
+    }
     let a = 0;
     while (a < n && text.charCodeAt(a) < 0x80) a++;
     if (a === n) {
