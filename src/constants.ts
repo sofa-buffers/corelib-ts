@@ -278,3 +278,9 @@ export type DecodeStatus = (typeof DecodeStatus)[keyof typeof DecodeStatus];
  * `LimitExceeded` rejection has no value among the three at all.
  */
 export type FeedStatus = typeof DecodeStatus.Complete | typeof DecodeStatus.Incomplete;
+
+/**
+ * Longest run of bytes copied element by element. Below it, the call into
+ * `TypedArray.prototype.set` (and the `subarray` it may need) costs more than the copy.
+ */
+export const BYTE_LOOP_MAX = 32;
