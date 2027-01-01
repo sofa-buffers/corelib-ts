@@ -38,6 +38,7 @@
 
 import {
   ARRAY_MAX,
+  BYTE_LOOP_MAX,
   FIXLEN_MAX,
   FLOAT_VIEW_COST,
   FLOAT_VIEW_MAX,
@@ -1284,6 +1285,13 @@ export class OStream implements ByteSink {
    */
   private writeRaw(data: Uint8Array): void {
     const total = data.length;
+    if (total <= BYTE_LOOP_MAX && this.buf.length - this.pos >= total) {
+      const buf = this.buf;
+      const p = this.pos;
+      for (let k = 0; k < total; k++) buf[p + k] = data[k]!;
+      this.pos = p + total;
+      return;
+    }
     let off = 0;
     while (off < total) {
       const room = this.ensureSome(total - off);

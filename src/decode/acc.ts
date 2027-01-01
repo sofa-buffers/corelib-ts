@@ -25,6 +25,7 @@
  * splits one payload at *every* offset and requires one answer.
  */
 
+import { BYTE_LOOP_MAX } from "../constants.js";
 import { argumentError } from "../errors.js";
 
 /**
@@ -176,7 +177,10 @@ export class PayloadAcc {
     const room = total - this.len;
     if (n > room) n = room;
     if (n > 0) {
-      dst.set(src.subarray(start, start + n), this.len);
+      if (n <= BYTE_LOOP_MAX) {
+        const at = this.len;
+        for (let k = 0; k < n; k++) dst[at + k] = src[start + k]!;
+      } else dst.set(src.subarray(start, start + n), this.len);
       this.len += n;
     }
     if (this.len < total) return null;
