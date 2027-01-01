@@ -56,6 +56,67 @@ const _utf8 = new TextDecoder("utf-8", { fatal: true });
 const FLAT_MAX = 16;
 
 /**
+ * Longest payload, in bytes, that {@link decodeShort} walks in JS. Short text with an
+ * umlaut or an accent is common, and the platform decoder's per-call setup is most of
+ * what such a string costs.
+ */
+const SHORT_MAX = 32;
+
+/**
+ * One code-unit array per length, so `fromCharCode.apply` gets its exact argument list
+ * without an allocation per string. Filled and consumed within one call.
+ */
+const UNITS: readonly number[][] = Array.from({ length: SHORT_MAX + 1 }, (_, n) =>
+  new Array<number>(n).fill(0),
+);
+
+/**
+ * Decode a short payload of 1- to 3-byte sequences into a flat string, or return
+ * `null` to leave it to the platform decoder.
+ *
+ * `null` is the answer to **everything** not proven well-formed here — a stray or
+ * missing continuation byte, an overlong form, a surrogate, a 4-byte sequence, a
+ * truncated tail — so the platform decoder stays the only place that refuses bytes.
+ * A pure-ASCII payload past {@link FLAT_MAX} goes there too: it is faster at those.
+ */
+function decodeShort(buf: Uint8Array, start: number, end: number): string | null {
+  const t = UNITS[SHORT_MAX]!;
+  let i = start;
+  let k = 0;
+  while (i < end) {
+    const c = buf[i]!;
+    if (c < 0x80) {
+      t[k++] = c;
+      i++;
+      continue;
+    }
+    // 0x80..0xc1 never leads a well-formed sequence; 0xf0 and up leads 4 bytes or none.
+    if (c < 0xc2 || c > 0xef || i + 1 >= end) return null;
+    const c1 = buf[i + 1]!;
+    if ((c1 & 0xc0) !== 0x80) return null;
+    if (c < 0xe0) {
+      t[k++] = ((c & 0x1f) << 6) | (c1 & 0x3f);
+      i += 2;
+      continue;
+    }
+    if (i + 2 >= end) return null;
+    const c2 = buf[i + 2]!;
+    if ((c2 & 0xc0) !== 0x80) return null;
+    const u = ((c & 0x0f) << 12) | ((c1 & 0x3f) << 6) | (c2 & 0x3f);
+    // Overlong below U+0800; U+D800..U+DFFF are surrogates.
+    if (u < 0x800 || (u >= 0xd800 && u <= 0xdfff)) return null;
+    // The platform decoder drops a leading BOM; leave that decision to it.
+    if (u === 0xfeff && i === start) return null;
+    t[k++] = u;
+    i += 3;
+  }
+  if (k === end - start) return null;
+  const units = UNITS[k]!;
+  for (let j = 0; j < k; j++) units[j] = t[j]!;
+  return String.fromCharCode.apply(null, units);
+}
+
+/**
  * Decode `buf[start..end)` as strict UTF-8 — the whole of `buf` when the range
  * is omitted, which is the shape a reassembled payload (see {@link PayloadAcc})
  * arrives in.
@@ -104,6 +165,10 @@ export function decodeUtf8(buf: Uint8Array, start = 0, end = buf.length): string
       case 16: return String.fromCharCode(buf[start]!, buf[start + 1]!, buf[start + 2]!, buf[start + 3]!, buf[start + 4]!, buf[start + 5]!, buf[start + 6]!, buf[start + 7]!, buf[start + 8]!, buf[start + 9]!, buf[start + 10]!, buf[start + 11]!, buf[start + 12]!, buf[start + 13]!, buf[start + 14]!, buf[start + 15]!);
       }
     }
+  }
+  if (n <= SHORT_MAX) {
+    const s = decodeShort(buf, start, end);
+    if (s !== null) return s;
   }
   try {
     return _utf8.decode(buf.subarray(start, end));
