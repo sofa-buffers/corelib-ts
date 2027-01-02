@@ -280,7 +280,13 @@ export type DecodeStatus = (typeof DecodeStatus)[keyof typeof DecodeStatus];
 export type FeedStatus = typeof DecodeStatus.Complete | typeof DecodeStatus.Incomplete;
 
 /**
- * Longest run of bytes copied element by element. Below it, the call into
- * `TypedArray.prototype.set` (and the `subarray` it may need) costs more than the copy.
+ * Longest payload written element by element. Above it, the copy costs more than the
+ * call into `TypedArray.prototype.set`.
  */
-export const BYTE_LOOP_MAX = 32;
+export const WRITE_LOOP_MAX = 8;
+
+/**
+ * The same limit for a piece read out of the input. Higher than {@link WRITE_LOOP_MAX},
+ * because `set` needs a `subarray` there, and that view is most of the cost.
+ */
+export const READ_LOOP_MAX = 32;

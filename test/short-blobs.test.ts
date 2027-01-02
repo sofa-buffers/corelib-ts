@@ -1,11 +1,11 @@
-/** Blob copies on both sides of `BYTE_LOOP_MAX`. */
+/** Blob copies on both sides of `WRITE_LOOP_MAX` and `READ_LOOP_MAX`. */
 import { describe, expect, it } from "vitest";
 import { OStream, PayloadAcc } from "../src/index.js";
 
 const payload = (n: number): Uint8Array => Uint8Array.from({ length: n }, (_, i) => 255 - i);
 
 describe("short blobs", () => {
-  for (const n of [0, 1, 4, 31, 32, 33, 64]) {
+  for (const n of [0, 1, 4, 7, 8, 9, 31, 32, 33, 64]) {
     it(`writeBlob of ${n} bytes is the same in one piece, exactly sized and through a sink`, () => {
       const out: number[] = [];
       const slow = new OStream(new Uint8Array(1), 0, (b, s, e) => {
